@@ -3,6 +3,7 @@
     python -m src.run pipeline [--dry-run]
     python -m src.run export
     python -m src.run cleanup
+    python -m src.run backfill weeks|seeds
 
 The repo is public, and so are its run logs and the output of its GitHub Actions. Both get
 totals and fixed reasons only, never the name or text of an unpublished candidate. Those are
@@ -26,6 +27,7 @@ from typing import Any
 
 from src import (
     airtable,
+    backfill,
     collect_edgar,
     collect_warn,
     config,
@@ -40,7 +42,7 @@ from src.collect_edgar import Filing
 from src.collect_warn import SOURCE_NOTES, Notice, is_known_block
 from src.common import name_words
 from src.headcount import read_headcount
-from src.public_files import CLEANUP, EXPORT, PIPELINE
+from src.public_files import BACKFILL, CLEANUP, EXPORT, PIPELINE, SEARCH_JOBS
 
 SEEN_PATH = airtable.REPO / config.SEEN_CSV
 LOGS_PATH = airtable.REPO / config.RUN_LOGS
@@ -106,8 +108,10 @@ class Report:
         self.reasons: Counter[str] = Counter()
         self.values: dict[str, Any] = {name: 0 for name in public_files.JOB_KEYS[job]}
         self.job = job
-        if job == PIPELINE:
+        if job in SEARCH_JOBS:
             self.values["dollars"] = f"{Decimal(0):.4f}"
+        if job == BACKFILL:
+            self.values |= {"weeks_searched": [], "weeks_done": []}
         elif job == EXPORT:
             self.values |= {"added": [], "withdrawn": [], "rejections": []}
 
@@ -130,7 +134,7 @@ class Report:
             "errors": self.errors,
             "warnings": self.warnings,
         } | self.values
-        if self.job == PIPELINE:
+        if self.job in SEARCH_JOBS:
             log["counts"] = {name: self.counts[name] for name in public_files.COUNTS}
             log["reasons"] = dict(sorted(self.reasons.items()))
         return log
@@ -376,7 +380,12 @@ def _collect_edgar(today: date, report: Report) -> list[Lead]:
 
 def _collect_warn(today: date, report: Report) -> list[Lead]:
     start = today - timedelta(days=config.WARN_LOOKBACK_DAYS)
-    found = collect_warn.collect(start, today)
+    return warn_leads(read_notices(start, today, report))
+
+
+def read_notices(start: date, end: date, report: Report) -> list[Notice]:
+    """Read the states' files. A state that fails is recorded, and the others are kept."""
+    found = collect_warn.collect(start, end)
     report.counts["warn_notices"] = len(found.notices)
     report.counts["warn_skipped"] = len(found.rejections)
     report.counts["warn_gaps"] = len(found.gaps)
@@ -390,13 +399,15 @@ def _collect_warn(today: date, report: Report) -> list[Lead]:
         report.warnings.append("warn_gaps")
     for text in (*found.gaps, *(f"skipped {r.source}: {r.reason}" for r in found.rejections)):
         report.detail(text)
-    return warn_leads(found.notices)
+    return found.notices
 
 
-def discover_leads(matcher: match.Matcher, today: date, report: Report) -> list[Lead]:
+def discover_leads(
+    matcher: match.Matcher, today: date, report: Report, start: date | None = None
+) -> list[Lead]:
     """Look for newly announced layoffs. A failure here must not lose the official sources."""
     try:
-        found = discover.discover(matcher, today)
+        found = discover.discover(matcher, today, start=start)
     except Exception as error:
         report.error("discovery_crashed", error)
         return []
@@ -409,21 +420,21 @@ def discover_leads(matcher: match.Matcher, today: date, report: Report) -> list[
     if found.failure:
         report.error(f"discovery_failed: {_failure_type(found.failure)}")
         report.detail(f"discovery: {found.failure}")
-    leads = [
-        Lead(
-            company=item.company,
-            layoff_announced=item.announced_on,
-            layoff_date=item.announced_on,
-            layoff_url=item.url,
-            layoff_source=item.source,
-            employees=item.employees,
-            workforce_fraction=item.workforce_fraction,
-            notes=list(item.notes),
-            is_announced=True,
-        )
-        for item in found.found
-    ]
-    return list(merge_leads(leads, report).values())
+    return list(merge_leads(map(announced_lead, found.found), report).values())
+
+
+def announced_lead(item: discover.Discovery) -> Lead:
+    return Lead(
+        company=item.company,
+        layoff_announced=item.announced_on,
+        layoff_date=item.announced_on,
+        layoff_url=item.url,
+        layoff_source=item.source,
+        employees=item.employees,
+        workforce_fraction=item.workforce_fraction,
+        notes=list(item.notes),
+        is_announced=True,
+    )
 
 
 def add_usage(report: Report, used: match.MatchResult | discover.DiscoveryResult) -> None:
@@ -454,13 +465,13 @@ def write_seen(path: Path, seen: dict[str, str]) -> None:
 # --- The pipeline ---
 
 
-def sign_in(report: Report) -> match.Matcher | None:
-    """Return the client for every Claude request of the run."""
+def sign_in(report: Report, **caps: Any) -> match.Matcher | None:
+    """Return a client for Claude requests, with a fresh sign-in and its own total spent."""
     try:
         # GitHub's token lasts about 5 minutes, so it is fetched just before it is used.
         if "ANTHROPIC_IDENTITY_TOKEN_FILE" in os.environ:
             match.refresh_identity_token()
-        return match.Matcher()
+        return match.Matcher(**caps)
     except Exception as error:
         report.error("claude_failed", error)
         return None
@@ -508,10 +519,10 @@ def _failure_type(reason: str) -> str:
 
 def check_statements(
     statements: Iterable[match.Statement], leads: dict[match.LayoffEvent, Lead], report: Report
-) -> tuple[list[Candidate], list[match.LayoffEvent]]:
-    """Check each statement's page. Return the candidates, and the events that did not pass."""
+) -> tuple[list[Candidate], dict[match.LayoffEvent, str]]:
+    """Check each statement's page. Return the candidates, and why the others did not pass."""
     candidates: list[Candidate] = []
-    refused: list[match.LayoffEvent] = []
+    refused: dict[match.LayoffEvent, str] = {}
     for statement in statements:
         try:
             checked = verify.verify(statement)
@@ -527,7 +538,7 @@ def check_statements(
         if checked.status in (verify.Status.VERIFIED, verify.Status.NEEDS_REVIEW):
             candidates.append(to_candidate(leads[statement.event], statement, checked))
         else:
-            refused.append(statement.event)
+            refused[statement.event] = checked.reason
     return candidates, refused
 
 
@@ -542,6 +553,8 @@ def to_candidate(
     if statement.statement_date >= lead.layoff_date:
         # Possible when a notice was filed late.
         lines.insert(1, "CHECK: the statement was made on or after Layoff Date.")
+    if checked.has_statement_date is False:
+        lines.insert(1, "CHECK: Statement Date is Claude's. It was not found on the page.")
     notes = "\n".join(lines)
     entry = Entry(
         company=lead.company,
@@ -716,6 +729,20 @@ def find_candidates(
     matcher = sign_in(report)
     announced = discover_leads(matcher, today, report) if matcher else []
     leads = fold_discoveries(official, announced, seen)
+    done = handle_leads(client, matcher, leads, seen, today, report)
+    return sorted(done)
+
+
+def handle_leads(
+    client: AirtableClient | None,
+    matcher: match.Matcher | None,
+    leads: list[Lead],
+    seen: dict[str, str],
+    today: date,
+    report: Report,
+    max_candidates: int = config.MAX_CANDIDATES_PER_RUN,
+) -> dict[str, str]:
+    """Take layoffs from dedup to review. Return each new ID that needs no more work, and why."""
     new = choose_new(leads, seen, report)
     merged: set[str] = set()
     if client:
@@ -726,20 +753,30 @@ def find_candidates(
     found = search(matcher, new, report)
     by_event = {lead.event: lead for lead in new}
     # The caps already allow fewer companies than this.
-    statements = found.statements[: config.MAX_CANDIDATES_PER_RUN]
+    statements = found.statements[:max_candidates]
     candidates, refused = check_statements(statements, by_event, report)
-    done = {*merged, *submit(candidates, client, today, report)}
+    done = dict.fromkeys(merged, "added to a record that already waits for review")
+    done |= dict.fromkeys(submit(candidates, client, today, report), backfill.SENT)
     # Anything else, such as a failed request, is tried again in the next run.
-    settled = [*found.not_found, *(problem.event for problem in found.rejections), *refused]
-    done |= {by_event[event].candidate_id for event in settled}
+    settled = dict.fromkeys(found.not_found, "no human-first statement found")
+    settled |= {item.event: f"statement refused: {item.reason}" for item in found.rejections}
+    settled |= {event: f"statement page failed: {reason}" for event, reason in refused.items()}
+    done |= {by_event[event].candidate_id: reason for event, reason in settled.items()}
     # An announcement that was folded into a layoff is finished when that layoff is.
-    others = [other for lead in leads if lead.candidate_id in done for other in lead.other_ids]
-    return sorted((done | set(others)) - seen.keys())
+    for lead in leads:
+        if lead.candidate_id in done:
+            done |= dict.fromkeys(lead.other_ids, done[lead.candidate_id])
+    return {identifier: reason for identifier, reason in done.items() if identifier not in seen}
 
 
 def _setup_problem(error: Exception) -> str:
     """Return a message that is safe to show, or only the error's type."""
-    safe = (AirtableError, match.MatchError, public_files.InvalidFileError)
+    safe = (
+        AirtableError,
+        backfill.HistoryError,
+        match.MatchError,
+        public_files.InvalidFileError,
+    )
     return str(error) if isinstance(error, safe) else type(error).__name__
 
 
@@ -752,6 +789,232 @@ def choose_new(leads: list[Lead], seen: dict[str, str], report: Report) -> list[
     report.counts["already_seen"] = len(in_scope) - len(new)
     report.counts["new_layoffs"] = len(new)
     return sorted(new, key=priority)
+
+
+# --- The backfill ---
+
+
+def run_backfill(
+    report: Report, mode: str, logs: Path = LOGS_PATH, seen_path: Path = SEEN_PATH
+) -> None:
+    """Look for layoffs of the past year, within caps of its own. Started by hand only."""
+    now = report.started
+    report.values["mode"] = mode
+    client: AirtableClient | None = None
+    caps = {
+        backfill.WEEKS: config.AIRTABLE_MAX_REQUESTS_BACKFILL,
+        backfill.SEEDS: config.AIRTABLE_MAX_REQUESTS_SEEDS,
+    }
+    # All of these are checked first, before anything is spent.
+    try:
+        history = backfill.read_history(logs, now)
+        seen = read_seen(seen_path)
+        client = AirtableClient(airtable.read_credentials(), caps[mode])
+        match.check_credentials()
+    except (
+        AirtableError,
+        backfill.HistoryError,
+        match.MatchError,
+        OSError,
+        ValueError,
+    ) as error:
+        report.error("setup_failed", error)
+        report.reasons[f"setup: {_setup_problem(error)}"] += 1
+        return
+    dollars = backfill.dollars_left(history, now)
+    if mode == backfill.WEEKS:
+        report.values["weeks_left"] = len(backfill.weeks_left(history))
+        if not backfill.weeks_left(history):
+            report.warnings.append("backfill_finished: no weeks are left")
+            return
+    if not backfill.fits_airtable(history, now, caps[mode]):
+        report.error("backfill_refused: it could pass the monthly Airtable limit")
+        return
+    is_affordable = (
+        backfill.has_room(dollars, 0)
+        if mode == backfill.WEEKS
+        else dollars >= config.MATCH_RESERVE_DOLLARS
+    )
+    if not is_affordable:
+        report.error("backfill_refused: the spending cap for the month or the backfill is reached")
+        return
+    work = backfill_weeks if mode == backfill.WEEKS else backfill_seeds
+    done: dict[str, str] = {}
+    try:
+        work(client, history, seen, dollars, done, report)
+    finally:
+        report.values["airtable_calls"] = client.request_count
+        # Written even after a crash, so that nothing is searched or created twice.
+        if done:
+            try:
+                write_seen(seen_path, seen | dict.fromkeys(sorted(done), now.date().isoformat()))
+            except OSError as error:
+                report.error("seen_not_written", error)
+
+
+def backfill_weeks(
+    client: AirtableClient,
+    history: backfill.History,
+    seen: dict[str, str],
+    dollars: Decimal,
+    done: dict[str, str],
+    report: Report,
+) -> None:
+    """Search a few past weeks, newest first, then handle everything they gave together."""
+    leads: list[Lead] = []
+    found_in: dict[date, set[str]] = {}
+    for week in backfill.weeks_left(history)[: config.BACKFILL_MAX_WEEKS_PER_RUN]:
+        new = {lead.candidate_id for lead in leads} - seen.keys()
+        left = dollars - Decimal(report.values["dollars"])
+        if not backfill.has_room(left, len(new)):
+            break
+        # The sign-in lasts 10 minutes, so each week gets a new one.
+        matcher = sign_in(report, max_dollars=left)
+        if matcher is None:
+            break
+        errors, warnings = len(report.errors), len(report.warnings)
+        found = discover_leads(matcher, week.end, report, week.start)
+        leads += found
+        if len(report.errors) > errors:
+            break  # The search didn't work, so this doesn't count as a try.
+        report.values["weeks_searched"].append(week.start.isoformat())
+        if len(report.warnings) == warnings:
+            found_in[week.start] = {lead.candidate_id for lead in found}
+    leads = list(merge_leads(leads, report).values())
+    if leads:
+        left = dollars - Decimal(report.values["dollars"])
+        limit = config.BACKFILL_MAX_COMPANIES_PER_RUN
+        matcher = sign_in(report, max_dollars=left, max_companies=limit)
+        today = report.started.date()
+        done |= handle_leads(client, matcher, leads, seen, today, report, limit)
+    # A week is finished when each of its layoffs is. Otherwise it is searched once more.
+    finished = [day for day, ids in found_in.items() if ids <= seen.keys() | done.keys()]
+    report.values["weeks_done"] = [day.isoformat() for day in finished]
+    searched = [date.fromisoformat(day) for day in report.values["weeks_searched"]]
+    tries = history.tries + Counter(searched)
+    given_up = [
+        day
+        for day in searched
+        if day not in finished and tries[day] >= config.BACKFILL_MAX_TRIES_PER_WEEK
+    ]
+    if given_up:
+        report.warnings.append(f"backfill_given_up: {len(given_up)} weeks were not finished")
+    report.values["weeks_left"] -= len(finished) + len(given_up)
+
+
+def backfill_seeds(
+    client: AirtableClient,
+    history: backfill.History,
+    seen: dict[str, str],
+    dollars: Decimal,
+    done: dict[str, str],
+    report: Report,
+) -> None:
+    """Check the layoffs in the Seeds table, and write what became of each one."""
+    try:
+        rows = airtable.read_seeds(client)
+    except AirtableError as error:
+        _airtable_failed(error, report)
+        return
+    report.values["seeds_read"] = len(rows)
+    results: dict[str, str] = {}
+    leads: dict[str, Lead] = {}
+    for record_id, lead in seed_leads(rows, report.started.date(), report).items():
+        if isinstance(lead, str):
+            results[record_id] = lead
+            report.reasons[f"seed: {lead}"] += 1
+        elif lead.candidate_id in seen:
+            results[record_id] = "already looked at: this company and layoff month"
+        else:
+            leads[record_id] = lead
+    if leads:
+        limit = config.BACKFILL_MAX_COMPANIES_PER_RUN
+        matcher = sign_in(report, max_dollars=dollars, max_companies=limit)
+        unique = list(merge_leads(leads.values(), report).values())
+        today = report.started.date()
+        done |= handle_leads(client, matcher, unique, seen, today, report, limit)
+        # One without an answer, such as after a failed request, stays blank for the next run.
+        results |= {
+            record_id: done[lead.candidate_id]
+            for record_id, lead in leads.items()
+            if lead.candidate_id in done
+        }
+    if not results:
+        return
+    try:
+        client.update_results(results)
+    except AirtableError as error:
+        _airtable_failed(error, report)
+        return
+    report.values["seeds_answered"] = len(results)
+
+
+def _airtable_failed(error: AirtableError, report: Report) -> None:
+    report.error("airtable_failed", error)
+    report.reasons[f"airtable: {error}"] += 1
+
+
+def seed_leads(
+    rows: dict[str, dict[str, Any]], today: date, report: Report
+) -> dict[str, Lead | str]:
+    """Return a layoff for each seed, or the reason that it can't be used, by record ID."""
+    results: dict[str, Lead | str] = {}
+    seeds: dict[str, backfill.Seed] = {}
+    for record_id, fields in rows.items():
+        try:
+            seeds[record_id] = backfill.parse_seed(fields, today)
+        except backfill.SeedError as error:
+            results[record_id] = str(error)
+    notices = _seed_notices(seeds.values(), today, report)
+    pages = verify.PageClient()
+    for record_id, seed in seeds.items():
+        lead = _seed_warn_lead(seed, notices)
+        if lead is None:
+            try:
+                lead = announced_lead(backfill.check_seed_page(seed, pages.get(seed.url)))
+            except (backfill.SeedError, verify.RefusedError, verify.UnreachableError) as error:
+                prefix = "WARN notice not found; " if backfill.is_government(seed.url) else ""
+                results[record_id] = f"{prefix}{error}"
+                continue
+        lead.notes.insert(0, "Added by hand in the Seeds table, not found by the pipeline.")
+        results[record_id] = lead
+    return results
+
+
+def _seed_notices(
+    seeds: Iterable[backfill.Seed], today: date, report: Report
+) -> list[Notice]:
+    """Read the states' own files if a seed links to a government page."""
+    days = [seed.announced_on for seed in seeds if backfill.is_government(seed.url)]
+    if not days:
+        return []
+    margin = timedelta(days=config.SEED_WARN_DAYS)
+    try:
+        return read_notices(min(days) - margin, min(max(days) + margin, today), report)
+    except Exception as error:  # A bug here must not lose the other seeds.
+        report.error(f"warn_failed: {collect_edgar.failure_kind(error)}")
+        return []
+
+
+def _seed_warn_lead(seed: backfill.Seed, notices: Iterable[Notice]) -> Lead | None:
+    """Return the layoff from an official WARN file, which is a US figure by law."""
+    if not backfill.is_government(seed.url):
+        return None
+    words = name_words(seed.company)
+    leads = warn_leads(
+        notice
+        for notice in notices
+        if name_words(notice.company) == words
+        and backfill.near(seed.announced_on, notice.notice_dates)
+    )
+    if not leads:
+        return None
+    lead = max(leads, key=lambda item: item.employees or 0)
+    if not lead.is_in_scope:
+        return None
+    if len(leads) > 1:
+        lead.notes.append("CHECK: this company also has notices for layoffs in other months.")
+    return lead
 
 
 # --- The other jobs ---
@@ -831,12 +1094,14 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
     )
     commands.add_parser(EXPORT)
     commands.add_parser(CLEANUP)
+    commands.add_parser(BACKFILL).add_argument("mode", choices=backfill.MODES)
     options = parser.parse_args(arguments)
     dry_run = getattr(options, "dry_run", False)
     jobs: dict[str, Callable[[Report], None]] = {
         PIPELINE: lambda report: run_pipeline(report, dry_run),
         EXPORT: run_export,
         CLEANUP: run_cleanup,
+        BACKFILL: lambda report: run_backfill(report, options.mode, logs),
     }
     report = Report(options.job, datetime.now(UTC))
     try:

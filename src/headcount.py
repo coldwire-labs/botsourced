@@ -74,6 +74,45 @@ TOTAL = re.compile(
 FROM_A_NUMBER = re.compile(r"\bfrom (?:approximately |about |roughly )?[0-9]", re.IGNORECASE)
 
 
+# For numbers of job cuts in the US. Case matters: "us" is a word, and states have capitals.
+BARE_NUMBER = re.compile(
+    r"(?<![\w$.,])(?P<number>[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,6})(?![\d.,]*\d)"
+)
+MONTH_BEFORE = re.compile(
+    r"\b(?:Jan|Feb|Mar|Apr|May|June?|July?|Aug|Sept?|Oct|Nov|Dec)[a-z]*\.? $"
+)
+US = r"(?:U\.S\.(?:A\.)?|USA?\b|United States\b)"
+# "in the U.S. and Canada" is more than the US.
+ONLY = r"(?!,? (?:and|or) (?:the )?[A-Z])"
+STATES = (
+    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia"
+    "|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts"
+    "|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey"
+    "|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania"
+    "|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington"
+    "|West Virginia|Wisconsin|Wyoming|District of Columbia"
+)
+PLACE = (
+    r"(?<!based )(?<!headquartered )\b(?:"
+    rf"(?:[Ii]n|[Aa]cross|[Tt]hroughout|[Ww]ithin) (?:the )?{US}{ONLY}(?!-based)"
+    rf"|(?:[Ii]n|[Aa]t|[Aa]cross|[Ff]rom) (?:[\w.&'-]+,? ){{0,5}}?(?:{STATES})\b(?!-based))"
+)
+IN_US_PLACE = re.compile(PLACE)
+IN_US = re.compile(
+    rf"{PLACE}|\b(?:{US}(?:-based)?|American) (?:[\w-]+ ){{0,2}}"
+    r"(?:employees|workers|jobs|positions|roles|staff|workforce|team members|personnel)\b"
+)
+# "300 of them in the U.S.", with no word such as jobs.
+BARE_IN_US = re.compile(rf"(?: of (?:them|those|these|which))?,?(?: are| were| will be)? {PLACE}")
+WORLDWIDE = re.compile(
+    r"\b(?:worldwide|global(?:ly)?|international(?:ly)?|(?:around|across) the (?:world|globe))\b",
+    re.IGNORECASE,
+)
+NOT_THE_PLACE = re.compile(
+    rf"{WORLDWIDE.pattern}|\b(?:includ|such as|some|most|many|part of|outside)", re.IGNORECASE
+)
+
+
 @dataclass(frozen=True)
 class Headcount:
     """The size of a layoff. At least one of the two numbers is set."""
@@ -134,6 +173,55 @@ def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] 
                 return shown, True
             unclear = unclear or shown
     return (unclear, False) if unclear else None
+
+
+def find_us_numbers(text: str) -> dict[int, tuple[str, bool]]:
+    """Return each number of job cuts that the text places in the US.
+
+    Each comes with its sentence, and whether it is exact. The words that place it must be next
+    to it, with no other count between them, so "1,500 jobs worldwide, 300 of them in the U.S."
+    gives only 300. A state's name counts too. A person still confirms the figure.
+    """
+    found: dict[int, tuple[str, bool]] = {}
+    for sentence in SENTENCE_END.split(text):
+        if not (CUT.search(sentence) or NEWS_CUT.search(sentence)):
+            continue
+        numbers = [match for match in BARE_NUMBER.finditer(sentence) if _may_be_count(match)]
+        for position, match in enumerate(numbers):
+            start = numbers[position - 1].end() if position else 0
+            later = numbers[position + 1].start() if position + 1 < len(numbers) else None
+            before, after = sentence[start : match.start()], sentence[match.end() : later]
+            count = COUNT.match(sentence, match.start())
+            is_people = bool(count and _is_count(count)) or bool(BARE_IN_US.match(after))
+            number = int(match["number"].replace(",", ""))
+            if not is_people or not 1 <= number <= MAX_EMPLOYEES or TOTAL.search(_before(match)):
+                continue
+            if _is_us(before, after):
+                is_exact = not UNCLEAR.search(_before(match))
+                old = found.get(number)
+                if old is None or (is_exact and not old[1]):
+                    found[number] = (sentence.strip()[:MAX_SENTENCE_LENGTH], is_exact)
+    return found
+
+
+def _may_be_count(match: re.Match[str]) -> bool:
+    """Leave out years, days of a month and percentages."""
+    before, after = match.string[: match.start()], match.string[match.end() :]
+    is_year = re.fullmatch(r"(?:19|20)[0-9]{2}", match["number"])
+    return not (is_year or MONTH_BEFORE.search(before) or re.match(r" ?(?:%|percent)", after))
+
+
+def _is_us(before: str, after: str) -> bool:
+    """Tell whether the words around a number, up to the next count, place it in the US."""
+    place = IN_US.search(after)
+    if place and not NOT_THE_PLACE.search(after[: place.start()]):
+        return True
+    places = list(IN_US_PLACE.finditer(before))
+    return bool(
+        places
+        and not WORLDWIDE.search(before[places[-1].end() :])
+        and not WORLDWIDE.search(after)
+    )
 
 
 def _only[T](found: dict[T | None, str]) -> T | None:

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from src import config, export, public_files
-from src.public_files import CLEANUP, EXPORT, PIPELINE, InvalidFileError
+from src.public_files import CLEANUP, EXPORT, PIPELINE, SEARCH_JOBS, InvalidFileError
 
 ID = "a" * 32
 OTHER_ID = "b" * 32
@@ -44,9 +44,12 @@ def log(job: str, /, **changes: Any) -> dict[str, Any]:
         "errors": [],
         "warnings": [],
     } | dict.fromkeys(public_files.JOB_KEYS[job], 0)
-    if job == PIPELINE:
+    if job in SEARCH_JOBS:
         counts = dict.fromkeys(public_files.COUNTS, 0)
         values |= {"counts": counts, "reasons": {}, "dollars": "0.1200"}
+    if job == public_files.BACKFILL:
+        weeks = ["2026-12-17"]
+        values |= {"mode": "weeks", "weeks_searched": weeks, "weeks_done": weeks}
     if job == EXPORT:
         values |= {"added": [ID], "withdrawn": [], "rejections": []}
     return values | changes

@@ -38,6 +38,17 @@ What a 31-day month costs, at 2 runs a day (62 runs):
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
 - **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
 
+**The backfill has caps of its own,** on top of the scheduled runs. Both of its modes share them:
+
+| Cap | Value | Setting |
+| --- | --- | --- |
+| Whole backfill | $5.00 | `BACKFILL_MAX_DOLLARS` |
+| Per run | $0.50 | `BACKFILL_MAX_DOLLARS_PER_RUN` |
+| December 2026 | $5.00 | `BACKFILL_MONTH_DOLLARS` |
+| Any later month | $2.50 | `BACKFILL_MAX_DOLLARS_PER_MONTH` |
+
+A full month of scheduled runs at their ceiling ($12.40) plus $2.50 is $14.90. Searching all 52 weeks costs about $2.55, and each company about $0.028 more.
+
 ### Airtable
 
 Airtable is on the Free plan and costs nothing. The plan allows [1,000 API calls per workspace per month](https://support.airtable.com/docs/managing-api-call-limits-in-airtable), [1,000 records per base](https://support.airtable.com/docs/airtable-plans) and 5 requests per second. The call limit covers the whole **workspace**, so give this base a workspace of its own.
@@ -56,7 +67,8 @@ Monthly API calls, for a 31-day month:
 - **Expected:** every run looks for Pending records and has a candidate, none needs a note, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
 - **Busiest:** every run also adds notes and creates 4 candidates, all are approved within a day, and the cleanup keeps up.
 - **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps. The export's cap covers a full base of 1,000 records with one retry.
-- **Not included:** extra runs by hand, and anything else that uses the workspace's API.
+- **Backfill:** at most 7 calls per `weeks` run and 11 per `seeds` run. A run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap add up to more than 900. So early in a full month only 1 or 2 runs fit, and later more do.
+- **Not included:** other extra runs by hand, and anything else that uses the workspace's API.
 - **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
 
 ### The Airtable table
@@ -78,6 +90,18 @@ The pipeline's own token can't add or change fields, so any later change to them
 5. Push the code, then run the export. It should give no errors or warnings.
 
 If the field is missing, Airtable refuses every new candidate and every export. If the formula still uses `Layoff Date`, the export refuses records whose two dates are a week or more apart.
+
+### The Seeds table
+
+`Seeds` is a second table in the same base, for layoffs that you add by hand. The pipeline's token already covers the whole base, so it needs no new access. Create it by hand with these exact names:
+
+| Field | Type |
+| --- | --- |
+| `Company` | Single line text (the first field) |
+| `Layoff URL` | URL |
+| `Layoff Announced` | Date, ISO format, no time |
+| `US Employees Cut` | Number, no decimals |
+| `Result` | Single line text. Leave it blank: the code fills it in |
 
 ## 2. Secrets: where they live, how to add and rotate them
 
@@ -197,9 +221,10 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe requirements-dev.in
 | `pipeline.yml` | Finds candidates and sends them to Airtable | `data/seen.csv`, its run log |
 | `export.yml` | Publishes Approved entries, withdraws Rejected ones | `data/entries.csv`, its run log |
 | `cleanup.yml` | Deletes old reviewed records from Airtable | Its run log |
-| `commit.yml` | Called by the other three. Checks their files and commits them | |
+| `backfill.yml` | Looks for layoffs of the past year. Started by hand only | `data/seen.csv`, its run log |
+| `commit.yml` | Called by the other four. Checks their files and commits them | |
 
-- **One at a time:** the three share a concurrency group, and waiting runs queue up.
+- **One at a time:** the four share a concurrency group, and waiting runs queue up.
 - **How files are committed:** the first job hands its files over as an artifact. `src/public_files.py` refuses the whole artifact if it finds a link, a file that job may not change, or anything not in the exact format. Only the export may change `data/entries.csv`, and `data/seen.csv` can only grow.
 - **Conflicts:** the commit is rebased onto the latest `main` and pushed, with one retry. If `main` has a conflicting change, the job fails and nothing is pushed. Run the workflow again. A repeated pipeline run doesn't create duplicates in Airtable, but it pays for its searches again.
 - **Commits by the workflows don't start other workflows.** This is [how `GITHUB_TOKEN` works](https://docs.github.com/en/actions/concepts/security/github_token). A site deploy that runs on `push` would miss every export, so it also needs a `workflow_run` trigger on `Export`.
@@ -244,6 +269,47 @@ The schedules are on. Each one is under `on:` in its workflow file, and starts f
 - **Time zone:** GitHub reads cron times in the [`timezone`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) given, so daylight saving needs no change.
 - **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
 - **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
+
+### The backfill
+
+It has no schedule. Each run is a real run: it spends Claude credit and creates `Pending` records.
+
+```sh
+gh workflow run backfill.yml -f mode=weeks
+gh workflow run backfill.yml -f mode=seeds
+```
+
+**`weeks`** searches up to 4 past weeks per run, newest first, over the 52 weeks that end on December 23, 2026. Run it again to go on.
+
+- **How it resumes:** each log in `logs/runs/` lists the weeks searched, the weeks finished and the dollars spent. Never delete a backfill log: the caps and the resume point depend on it.
+- **`weeks_left`** in the log says how many weeks remain. At 0, the backfill is finished.
+- **An unfinished week** is searched once more, for example when the money ran out before each layoff was checked. After 2 tries it is dropped, with the warning `backfill_given_up`. A search that failed doesn't count as a try.
+- **If a run's commit fails,** its spending and progress are not counted. The Claude Console limit is the backstop.
+
+**`seeds`** checks up to 10 rows of the [Seeds table](#the-seeds-table) that have no `Result`.
+
+- **Fill in** `Company` as the page writes it, `Layoff URL` and `Layoff Announced`. `US Employees Cut` is needed only if the page gives several US figures.
+- **A seed needs a US headcount.** Code accepts a number only if words next to it place it in the US or a US state, such as "300 jobs in Ohio". Confirm the figure in review: code can misread a sentence.
+- **For a WARN notice,** link to the state's own page. The code then looks for the company in the files of the six states it reads, within 14 days of your date, and uses the state's date and number. It can't read PDFs, or notices from other states. Washington's list has only the newest notices.
+- **Never name a company in a workflow input, a commit or an issue** before it is published. The table is private, and this repo is not.
+
+| Result | Meaning |
+| --- | --- |
+| `sent to review` | It is in `Entries` as `Pending` |
+| `added to a record that already waits for review` | It is in that record's `Reviewer Notes` |
+| `no US figure` | The page has no US number of job cuts, or only a worldwide one. Nothing was stored |
+| `already looked at...` | The company and month are in `data/seen.csv` |
+| `no human-first statement found`, or `statement ...` | The layoff was fine, but there is no usable statement |
+| Blank after a run | Not reached, or a request failed. The next run tries again |
+| Anything else | What to fix in the row, or why the page can't be used |
+
+To try a seed again after a page or format problem, fix the row and clear its `Result`.
+
+| In `errors` | Meaning |
+| --- | --- |
+| `backfill_refused: the spending cap...` | This month's cap or the $5 total is used up |
+| `backfill_refused: it could pass the monthly Airtable limit` | Try again later in the month, or next month |
+| `setup_failed: HistoryError` | A log in `logs/runs/` can't be read, so past spending is unknown. Restore it from git |
 
 ### When a run fails
 
@@ -301,7 +367,11 @@ An entry also needs a human-first statement from the 12 months before the layoff
 
 A human-first statement is the company or a named executive saying that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI or automation. Claims about how training works, safety, quality, products or hiring don't count unless the quoted words also say that. **Code can't check this, so judge it for every candidate.**
 
+**Some layoffs are added by hand.** A maintainer can list a known layoff as a seed. It passes the same kind of checks and review as any other, and needs a US headcount, but a person chose it. The one-time backfill also looks for layoffs from December 25, 2025 to December 23, 2026. So the tracker is not a random sample, and its rows can't be used to work out how common this is.
+
 ### What can be missed
+
+- **Older layoffs.** A web search finds recent news better than old news, and old pages can be gone or behind a paywall.
 
 - **Small layoffs outside the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
 - **California layoffs, while its site blocks us,** unless an SEC filing or the discovery search finds them.
@@ -434,6 +504,7 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 | `needs_review` | A person must check it: the source is a PDF, the company name is not on the page, or the page redirected to a different domain |
 
 - **What reaches Airtable:** `verified` and `needs_review` results can become `Pending` candidates, with any review reason in `Reviewer Notes`. `failed` and `unreachable` results are only logged.
+- **The statement's date:** if it is not on the page, `Reviewer Notes` has a CHECK line. Claude gave the date, so confirm it by hand.
 - **End of the quote:** one comma or semicolon at the end is removed before the check. Nothing else in the quote is changed.
 - **Meaning is not checked:** code can't tell who said the quote, or whether the text around it changes its meaning. A reviewer must read the page, even for a `verified` result.
 - **Pages built with JavaScript:** only the HTML that the server sends is read. A quote that a script adds later is marked `failed`. So is a page that shows a bot check instead of the article.

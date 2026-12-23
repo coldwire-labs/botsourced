@@ -8,13 +8,17 @@ from pathlib import Path
 
 import pytest
 
+from src import backfill
+
 WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
-CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml")
+CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
+CALLS_CLAUDE = ("pipeline.yml", "backfill.yml")
 # The cron lines, all in New York time. commit.yml runs only when another workflow calls it.
 SCHEDULES = {
     "pipeline.yml": ["17 7 * * *", "17 19 * * *"],
     "export.yml": ["23 12 * * *"],
     "cleanup.yml": ["37 14 * * 0"],
+    "backfill.yml": [],
     "commit.yml": [],
 }
 
@@ -56,6 +60,23 @@ def test_schedules(name: str) -> None:
     assert text.count("cron:") == text.count("timezone:") == len(SCHEDULES[name])
 
 
+def test_the_backfill_budget_knows_every_scheduled_run() -> None:
+    known: dict[str, list[str]] = {name: [] for name in WORKFLOWS}
+    for job, hour, minute, weekday in backfill.SCHEDULE:
+        day = "*" if weekday is None else (weekday + 1) % 7  # Cron counts from Sunday.
+        known[f"{job}.yml"].append(f"{minute} {hour} * * {day}")
+    assert known == SCHEDULES
+
+
+def test_the_backfill_takes_only_a_mode() -> None:
+    """Logs are public and show what a step is given, so an input must never name a company."""
+    text = WORKFLOWS["backfill.yml"]
+    inputs = text.split("    inputs:\n")[1].split("\npermissions:\n")[0]
+    assert re.findall(r"^ {6}(\w+):", inputs, re.MULTILINE) == ["mode"]
+    assert re.findall(r"^ {10}- (\w+)", inputs, re.MULTILINE) == list(backfill.MODES)
+    assert text.count("${{ inputs.") == 1 and "MODE: ${{ inputs.mode }}" in text
+
+
 def test_a_scheduled_pipeline_run_is_a_real_run() -> None:
     """A scheduled run has no inputs, so inputs.dry_run is empty, which counts as false.
 
@@ -84,7 +105,7 @@ def test_only_the_commit_job_keeps_git_credentials() -> None:
 
 def test_permissions() -> None:
     for name, text in WORKFLOWS.items():
-        assert text.count("id-token: write") == (name == "pipeline.yml")
+        assert text.count("id-token: write") == (name in CALLS_CLAUDE)
         assert text.count("contents: write") == 1
     for name in CALLERS:
         run_job, commit_job = WORKFLOWS[name].split("\n  commit:\n")
@@ -100,7 +121,7 @@ def test_secrets_are_passed_only_to_the_step_that_runs_the_job() -> None:
         using = [step for step in steps if "secrets." in step]
         assert len(using) == 1
         assert f"run: python -m src.run {job}" in using[0]
-        assert ("secrets.ANTHROPIC_" in using[0]) == (name == "pipeline.yml")
+        assert ("secrets.ANTHROPIC_" in using[0]) == (name in CALLS_CLAUDE)
 
 
 # --- The commit script ---

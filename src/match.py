@@ -397,8 +397,13 @@ class Matcher:
         client: Any = None,
         refresh_token: Callable[[], None] = refresh_identity_token,
         today: date | None = None,
+        max_dollars: Decimal | None = None,
+        max_companies: int | None = None,
     ) -> None:
+        """The caps are those of a scheduled run, unless the backfill gives its own."""
         check_credentials()
+        self._max_dollars = config.MATCH_MAX_DOLLARS_PER_RUN if max_dollars is None else max_dollars
+        self._max_companies = max_companies or config.MATCH_MAX_COMPANIES_PER_RUN
         self._client = client or anthropic.Anthropic(
             max_retries=0, timeout=config.CLAUDE_TIMEOUT_SECONDS
         )
@@ -414,7 +419,9 @@ class Matcher:
         started = 0
         stopped = ""
         for event in events:
-            stopped = stopped or _cap_reached(started, self.spent + result.dollars)
+            stopped = stopped or _cap_reached(
+                started, self.spent + result.dollars, self._max_dollars, self._max_companies
+            )
             if stopped:
                 result.not_searched.append(Problem(event, stopped))
                 continue
@@ -465,11 +472,16 @@ class Matcher:
         return self._client.messages.create(**request)
 
 
-def _cap_reached(started: int, spent: Decimal) -> str:
-    if started >= config.MATCH_MAX_COMPANIES_PER_RUN:
-        return f"reached {config.MATCH_MAX_COMPANIES_PER_RUN} companies"
-    if spent + config.MATCH_RESERVE_DOLLARS > config.MATCH_MAX_DOLLARS_PER_RUN:
-        return f"could pass ${config.MATCH_MAX_DOLLARS_PER_RUN} for the run"
+def _cap_reached(
+    started: int,
+    spent: Decimal,
+    max_dollars: Decimal = config.MATCH_MAX_DOLLARS_PER_RUN,
+    max_companies: int = config.MATCH_MAX_COMPANIES_PER_RUN,
+) -> str:
+    if started >= max_companies:
+        return f"reached {max_companies} companies"
+    if spent + config.MATCH_RESERVE_DOLLARS > max_dollars:
+        return f"could pass ${max_dollars} for the run"
     return ""
 
 

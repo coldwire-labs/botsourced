@@ -27,11 +27,22 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff was announced. The search window comes from `Layoff Announced`, not `Layoff Date`.
 4. `verify.py` fetches the statement page and checks the quote appears verbatim. For an 8-K or WARN notice, the layoff side counts as verified by provenance, because our collectors fetched it from the official source; `Reviewer Notes` says which file or filing. For a discovery lead, the page check in `discover.py` applies, and its date and number are always flagged. An 8-K's layoff date (its filing date) and its headcount (read by `headcount.py`) are always flagged for the reviewer. An 8-K without one clear headcount or percentage is skipped.
 5. The statement check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only for `verified` or `needs_review`. For `needs_review`, the reason goes in `Reviewer Notes`. For `failed` or `unreachable`, nothing goes to Airtable; only the reason is logged, without the company.
-6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`. Run logs, workflow output and artifacts are public: totals and fixed reasons only, never a name, quote, URL or Candidate ID of an unpublished candidate.
+6. Top 5 candidates per run (10 for a backfill run) go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`. Run logs, workflow output and artifacts are public: totals and fixed reasons only, never a name, quote, URL or Candidate ID of an unpublished candidate.
 7. A daily export appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
    A weekly cleanup then makes room in Airtable (see "Permanent record and cleanup").
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
    Before it displays a cell, the site must remove exactly one leading apostrophe added by the CSV injection guard, using the same rule as `restore()` in `src/export.py`: remove one only if the cell starts with one or more apostrophes followed by `=`, `+`, `-`, `@`, a tab, a carriage return, or a full-width `＝`, `＋`, `－` or `＠`. Leave every other apostrophe alone, because quotes are verbatim.
+
+### Backfill
+
+`backfill.yml` is started by hand only and never has a schedule. Its one input is the mode:
+
+- **`weeks`** runs the discovery search on up to 4 past weeks per run, newest first, over the 52 weeks that end on 2026-12-23. The usual page check, statement search, verification and `Pending` records follow.
+- **`seeds`** reads up to 10 rows without a `Result` from Airtable's `Seeds` table. A seed needs a US headcount: a WARN notice in one of our state files, or a page that states a US figure. A seed whose page gives no US figure gets the Result `no US figure`, and nothing else is stored.
+- **Resume point:** the run logs. Each backfill log lists `weeks_searched` and `weeks_done` (first days only) and `dollars`. A week is done when every layoff it gave is settled, and is searched at most twice. Never move `BACKFILL_LAST_DAY` or delete a backfill log.
+- **Caps, shared by both modes:** $5 in total, $0.50 per run, and per month $5 for December 2026 and $2.50 after that. A run refuses to start if a cap is reached.
+- **Airtable guard:** a run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap (7 for weeks, 11 for seeds) add up to more than 900.
+- **Never add a workflow input that names a company.** Public logs show the values that a step is given.
 
 ## Repo layout
 
@@ -47,9 +58,10 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 | `src/verify.py` | Deterministic checks, no LLM |
 | `src/airtable.py` | Airtable client: batched creates, notes added to Pending records, reads of Approved and Rejected records, weekly cleanup of Rejected and published Approved records |
 | `src/export.py` | Appends Approved records to `data/entries.csv` and removes withdrawn ones |
-| `src/headcount.py` | Reads the size of a layoff from 8-K text, and finds a given number on a page, with fixed rules |
+| `src/headcount.py` | Reads the size of a layoff from 8-K text, and finds a given number or US figures on a page, with fixed rules |
 | `src/public_files.py` | Formats of the committed files, and the check before each commit. Standard library only |
-| `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup` |
+| `src/backfill.py` | Backfill rules: weeks left, spending caps, Airtable guard, and the check of a seed |
+| `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup`, `backfill weeks\|seeds` |
 | `.github/workflows/` | One workflow for each job, and `commit.yml`, the only one with write access |
 | `site/` | Public static site for GitHub Pages |
 | `data/` | `entries.csv` (the permanent public record), `seen.csv` (dedup) |
@@ -74,6 +86,7 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 **Claude API**
 - Model IDs live in `config.py`. Default: `claude-haiku-5-5` for search and extraction. A second, independent check with the current Sonnet model (`claude-sonnet-5-6` as of December 2026) is planned but off at launch.
 - Web search costs $10 per 1,000 searches. Hard caps: 3 searches per company, 4 companies per run, $0.20 per run ($12.40 in a 31-day month). $0.07 is set aside before each company. The discovery search goes first and uses up to 4 searches per run, one of them focused on tech and AI layoffs, inside the same $0.20.
+- The backfill has caps of its own, on top of these (see "Backfill").
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
 
 **Airtable**
@@ -93,6 +106,8 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 
 ## Airtable schema (field names are exact)
 
+Table `Seeds`, for layoffs added by hand: `Company`, `Layoff URL`, `Layoff Announced`, `US Employees Cut` (optional), `Result`. The code writes `Result` and nothing else in this table.
+
 Table `Entries`:
 `Company`, `Statement Quote`, `Speaker`, `Statement Date`, `Statement URL`, `Layoff Announced`, `Layoff Date`, `Employees Cut`, `% of Workforce`, `Gap (weeks)` (formula, read only), `Layoff URL`, `Layoff Source` (SEC 8-K, WARN notice, Company statement, News), `Confirmed AI-Related` (checkbox), `AI Statement URL`, `Status` (Pending, Approved, Rejected), `Candidate ID`, `Confidence`, `Reviewer Notes`.
 
@@ -100,7 +115,7 @@ Table `Entries`:
 - `Layoff Date`: the date the layoff takes effect. An 8-K or a discovery lead doesn't give one, so it repeats `Layoff Announced` and is flagged. The Candidate ID uses its month.
 - `Gap (weeks)`: from `Statement Date` to `Layoff Announced`.
 
-The code never writes `Approved`. Only a human does. In an existing record, the only field the code ever changes is `Reviewer Notes`, and only while the record is `Pending`.
+The code never writes `Approved`. Only a human does. In an existing record of `Entries`, the only field the code ever changes is `Reviewer Notes`, and only while the record is `Pending`.
 
 ## Entry rules (enforce in code)
 
@@ -108,7 +123,7 @@ The code never writes `Approved`. Only a human does. In an existing record, the 
 - One exception, for the layoff side only: `Layoff Source` can be `News`. Every such candidate carries the note "CHECK: confirm the article credits the number to the company, a named executive or a filing." A reviewer approves it only if that is true. When there is also a company or press-wire page that passes the check, that page is the `Layoff URL`.
 - The statement must be the company or a named executive saying that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI or automation. Training as a process, safety, quality, product and hiring claims don't count unless the quoted words also say that. Code can't check this, so the prompt in `match.py` and the reviewer must.
 - Quote under 15 words, verbatim, and found on the fetched page. The only change allowed is removing one comma or semicolon from its end.
-- Statement date must be before `Layoff Announced`, and no more than 12 months before. If it is not before `Layoff Date` too, as can happen with a late notice, it is flagged for the reviewer.
+- Statement date must be before `Layoff Announced`, and no more than 12 months before. If it is not before `Layoff Date` too, as can happen with a late notice, it is flagged for the reviewer. If the statement's date is not on its page, that is flagged too.
 - `Confirmed AI-Related` is set only when the company or an exec ties the cuts to AI on record, with `AI Statement URL` filled. Never from analyst or press inference.
 - Compute the gap in code and compare it with Airtable's formula result when reading back.
 

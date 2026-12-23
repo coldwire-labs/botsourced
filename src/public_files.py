@@ -24,12 +24,20 @@ from src import config
 PIPELINE = "pipeline"
 EXPORT = "export"
 CLEANUP = "cleanup"
-JOBS = (PIPELINE, EXPORT, CLEANUP)
+BACKFILL = "backfill"
+JOBS = (PIPELINE, EXPORT, CLEANUP, BACKFILL)
+# Jobs whose logs count what became of each layoff.
+SEARCH_JOBS = (PIPELINE, BACKFILL)
 
 MAX_FILE_BYTES = 20_000_000
 FOLDERS = ("data", "logs", config.RUN_LOGS)
 # Which data file each job may change, besides its log. Only the export can publish.
-DATA_FILES = {PIPELINE: config.SEEN_CSV, EXPORT: config.ENTRIES_CSV, CLEANUP: None}
+DATA_FILES = {
+    PIPELINE: config.SEEN_CSV,
+    EXPORT: config.ENTRIES_CSV,
+    CLEANUP: None,
+    BACKFILL: config.SEEN_CSV,
+}
 
 CANDIDATE_ID = re.compile(r"[0-9a-f]{32}")
 RECORD_ID = re.compile(r"rec[A-Za-z0-9]{14}")
@@ -99,18 +107,29 @@ COUNTS = (
     "refused_candidates",
 )
 COMMON_KEYS = ("job", "started_at", "finished_at", "exit_code", "errors", "warnings")
+SEARCH_KEYS = (
+    "airtable_calls",
+    "counts",
+    "reasons",
+    "searches",
+    "input_tokens",
+    "output_tokens",
+    "dollars",
+)
 JOB_KEYS = {
-    PIPELINE: (
-        "airtable_calls",
-        "counts",
-        "reasons",
-        "searches",
-        "input_tokens",
-        "output_tokens",
-        "dollars",
-    ),
+    PIPELINE: SEARCH_KEYS,
     EXPORT: ("airtable_calls", "added", "withdrawn", "rejections", "row_count"),
     CLEANUP: ("airtable_calls", "rejected_deleted", "approved_deleted", "record_count"),
+    # The weeks are first days. They say nothing about what was found.
+    BACKFILL: (
+        *SEARCH_KEYS,
+        "mode",
+        "weeks_searched",
+        "weeks_done",
+        "weeks_left",
+        "seeds_read",
+        "seeds_answered",
+    ),
 }
 
 
@@ -287,6 +306,9 @@ _LOG_TESTS: dict[str, Callable[[Any], bool]] = {
     "added": _is_list(_is_id),
     "withdrawn": _is_list(_is_id),
     "rejections": _is_list(_is_rejection),
+    "mode": lambda value: value in ("weeks", "seeds"),
+    "weeks_searched": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
+    "weeks_done": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
 }
 
 

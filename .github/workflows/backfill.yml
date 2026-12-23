@@ -1,0 +1,94 @@
+# Looks for layoffs of the past year, for review. Started by hand only, with caps of its own.
+# Never add an input for a company name: this repo's logs show every value a step is given.
+name: Backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: weeks searches past weeks. seeds reads the Seeds table in Airtable.
+        type: choice
+        options:
+          - weeks
+          - seeds
+        default: weeks
+
+permissions:
+  contents: read
+
+# Shared by every workflow that commits, so two never overlap. Waiting runs are kept.
+concurrency:
+  group: botsourced-data
+  queue: max
+
+jobs:
+  backfill:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # Claude sign-in with Workload Identity Federation.
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # The latest, because an earlier run may have committed while this one waited.
+          persist-credentials: false
+
+      - name: Note the commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      # src/run.py fetches GitHub's identity token itself, before each part that calls Claude,
+      # because a sign-in lasts only 10 minutes.
+      - name: Run the backfill
+        run: python -m src.run backfill "$MODE"
+        env:
+          MODE: ${{ inputs.mode }}
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/github-identity-token
+
+      # These two run even if the backfill exited with 1, so its results are kept.
+      - name: Gather the files to commit
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir "$RUNNER_TEMP/to-commit"
+          git ls-files -z --others --modified -- data/seen.csv logs/runs \
+            | xargs -0 -r cp --parents -t "$RUNNER_TEMP/to-commit"
+
+      # Artifacts of a public repo are public. These files are about to be committed anyway.
+      - name: Hand the files to the commit job
+        id: upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: to-commit
+          path: ${{ runner.temp }}/to-commit
+          if-no-files-found: error
+          retention-days: 7
+
+  commit:
+    needs: backfill
+    # Runs even if the backfill exited with 1. The workflow still counts as failed.
+    if: ${{ !cancelled() && needs.backfill.outputs.artifact-id != '' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/commit.yml
+    with:
+      job: backfill
+      commit: ${{ needs.backfill.outputs.commit }}

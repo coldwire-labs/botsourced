@@ -73,6 +73,9 @@ class FakeAirtable:
 
     def __init__(self, max_requests: int = 50, faults: list[Any] | None = None) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
+        # The Seeds table. table is the one that the current request names.
+        self.seeds: dict[str, dict[str, Any]] = {}
+        self.table = self.rows
         self.faults = faults or []
         self.requests: list[tuple[str, str, Any]] = []
         self.headers: list[dict[str, str]] = []
@@ -103,6 +106,7 @@ class FakeAirtable:
         parts = urlsplit(request.full_url)
         assert (parts.scheme, parts.netloc) == ("https", "api.airtable.com")
         body = json.loads(request.data) if request.data else None
+        self.table = self.seeds if parts.path.split("/")[3] == "Seeds" else self.rows
         if request.get_method() == "DELETE":
             kind, work = "delete", lambda: self._delete(parts.query)
         elif request.get_method() == "PATCH":
@@ -133,15 +137,15 @@ class FakeAirtable:
 
     def _update(self, body: dict[str, Any]) -> dict[str, Any]:
         for row in body["records"]:
-            self.rows[row["id"]]["fields"] |= row["fields"]
-        return {"records": [self.rows[row["id"]] for row in body["records"]]}
+            self.table[row["id"]]["fields"] |= row["fields"]
+        return {"records": [self.table[row["id"]] for row in body["records"]]}
 
     def _create(self, body: dict[str, Any]) -> dict[str, Any]:
         ids = [self.add(row["fields"]) for row in body["records"]]
         return {"records": [self.rows[identifier] for identifier in ids]}
 
     def _list(self, body: dict[str, Any]) -> dict[str, Any]:
-        rows = [row for row in self.rows.values() if self._matches(row, body)]
+        rows = [row for row in self.table.values() if self._matches(row, body)]
         start = int(body.get("offset", 0))
         end = start + body["pageSize"]
         return {"records": rows[start:end]} | ({"offset": str(end)} if end < len(rows) else {})
@@ -151,7 +155,7 @@ class FakeAirtable:
         if formula is None or self.broken_filter:
             return True
         tests = re.findall(r"\{([^}]+)\}='([^']*)'", formula)
-        return any(row["fields"].get(name) == value for name, value in tests)
+        return any((row["fields"].get(name) or "") == value for name, value in tests)
 
 
 def candidates(count: int) -> list[Candidate]:
@@ -193,6 +197,7 @@ def setup_fields() -> dict[str, dict[str, Any]]:
 def test_field_names_and_options_match_the_setup_script() -> None:
     fields = setup_fields()
     ours = {value for name, value in vars(config).items() if name.startswith("FIELD_")}
+    ours -= {"US Employees Cut", "Result"}  # Only in the Seeds table.
     assert ours == set(fields) | {"Gap (weeks)"}
 
     def options(name: str) -> tuple[str, ...]:

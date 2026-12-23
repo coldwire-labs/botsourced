@@ -10,6 +10,7 @@ copied into a reason.
 Passing does not show who said the quote or what they meant. A person still checks that.
 """
 
+import calendar
 import codecs
 import http.client
 import ipaddress
@@ -20,7 +21,7 @@ import threading
 import time
 import unicodedata
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from html.parser import HTMLParser
 from urllib.parse import quote as percent_encode
@@ -115,6 +116,8 @@ class Verification:
     # Where the page was found, after any redirects. None if no page was read.
     final_url: str | None
     checked_at: datetime
+    # Whether the page shows the statement's date. None if no page's text was read.
+    has_statement_date: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -493,6 +496,21 @@ def has_company(company: str, text: str) -> bool:
     return any(match[0] != match[0].lower() for match in found)
 
 
+def has_date(day: date, text: str, html: str) -> bool:
+    """Look for the date in the text as people write it, or in the page's own data."""
+    if f"{day}" in html:
+        return True
+    month = calendar.month_name[day.month]
+    names = rf"(?:{month}|{month[:3]}\.?|{month[:4]}\.?)"
+    number = rf"0?{day.day}"
+    forms = (
+        rf"\b{names} {number}(?:st|nd|rd|th)?,? {day.year}\b",
+        rf"\b{number}(?:st|nd|rd|th)? {names},? {day.year}\b",
+        rf"\b0?{day.month}/{number}/{day.year}\b",
+    )
+    return any(re.search(form, text, re.IGNORECASE) for form in forms)
+
+
 def same_domain(first: str, second: str) -> bool:
     """Return whether two hosts match, ignoring www, or one is a subdomain of the other.
 
@@ -524,12 +542,16 @@ def verify(statement: Statement, client: PageClient | None = None) -> Verificati
     client = client or PageClient()
     checked_at = datetime.now(UTC)
     final_url = None
+    date_found = None
     try:
         page = client.get(statement.url)
         final_url = page.url
         status, reason = check_page(statement, page)
+        if page.html is not None:
+            text = "\n".join(read_text(page.html))
+            date_found = has_date(statement.statement_date, text, page.html)
     except RefusedError as error:
         status, reason = Status.FAILED, str(error)
     except UnreachableError as error:
         status, reason = Status.UNREACHABLE, str(error)
-    return Verification(statement, status, reason, final_url, checked_at)
+    return Verification(statement, status, reason, final_url, checked_at, date_found)
