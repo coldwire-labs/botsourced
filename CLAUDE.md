@@ -28,7 +28,8 @@ Twice-daily GitHub Actions job:
 4. `verify.py` fetches both pages and checks the quote appears verbatim, dates parse, the statement predates the layoff, and the headcount appears in the layoff source.
 5. Each source check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only if both sources are `verified` or `needs_review`. If either is `needs_review`, the reason goes in `Reviewer Notes`. If either is `failed` or `unreachable`, nothing goes to Airtable; it is only logged, with the reason.
 6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`.
-7. A daily export writes `Approved` Airtable records to `data/entries.csv`.
+7. A daily export appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
+   A weekly cleanup then makes room in Airtable (see "Permanent record and cleanup").
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
 
 ## Repo layout
@@ -42,11 +43,11 @@ Twice-daily GitHub Actions job:
 | `src/collect_gdelt.py` | People-first statement and AI layoff news leads from the GDELT DOC API |
 | `src/match.py` | Claude API search for the human-first statement |
 | `src/verify.py` | Deterministic checks, no LLM |
-| `src/airtable.py` | Airtable client: batched creates, weekly Rejected cleanup |
-| `src/export.py` | Approved records to `data/entries.csv` |
+| `src/airtable.py` | Airtable client: batched creates, Approved reads, weekly cleanup of Rejected and published Approved records |
+| `src/export.py` | Appends Approved records to `data/entries.csv` and removes withdrawn ones |
 | `src/run.py` | Pipeline entry point |
 | `site/` | Public static site for GitHub Pages |
-| `data/` | `entries.csv`, `seen.csv`, `rejected.csv` |
+| `data/` | `entries.csv` (the permanent public record), `seen.csv` (dedup) |
 | `logs/runs/` | One JSON log per run |
 | `tests/` | pytest |
 
@@ -76,7 +77,17 @@ Twice-daily GitHub Actions job:
 **Airtable**
 - Free plan: 1,000 records per base, 1,000 API calls per month, 5 requests per second.
 - Batch writes in groups of 10. Never list the whole table to dedup; `data/seen.csv` is the dedup source.
-- Expected use: under 250 calls a month. Log the call count per run.
+- The 1,000 calls are per workspace. Budget for a 31-day month: 195 expected, 267 busiest, 854 if every run reaches its hard cap. Caps per run, retries included: create 6, export 12, cleanup 22. The full table is in `docs/SETUP.md`; keep both in step with `config.py`.
+- Log the call count per run.
+
+**Permanent record and cleanup**
+- `data/entries.csv` in git is the permanent record. Airtable is only the review queue.
+- The export appends and never rebuilds: published entries leave Airtable after about 30 days, so a record missing from Airtable is not a reason to remove its row.
+- `data/entries.csv` must have a `Candidate ID` column with a valid ID in every row. The cleanup stops with an error otherwise.
+- The weekly cleanup deletes `Rejected` records created 7+ days ago, and `Approved` records created 30+ days ago whose Candidate ID is in the committed `data/entries.csv`. Check `Status` and `Candidate ID` in Python before deleting.
+- Withdrawal: to withdraw a published entry, a reviewer sets its record to `Rejected`. The export removes the published row, and the cleanup keeps the record until the row is gone from the committed `data/entries.csv`.
+- Rejections are never published. `data/seen.csv` prevents repeats.
+- The cleanup returns a warning for the run log when Airtable holds 800 or more records.
 
 ## Airtable schema (field names are exact)
 

@@ -34,7 +34,62 @@ What a 31-day month costs, at 2 runs a day (62 runs):
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
 - **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
 
+### Airtable
+
+Airtable is on the Free plan and costs nothing. The plan allows [1,000 API calls per workspace per month](https://support.airtable.com/docs/managing-api-call-limits-in-airtable), [1,000 records per base](https://support.airtable.com/docs/airtable-plans) and 5 requests per second. The call limit covers the whole **workspace**, so give this base a workspace of its own.
+
+Monthly API calls, for a 31-day month:
+
+| Job | Runs | Expected | Busiest | Worst case (hard caps) | Cap per run |
+| --- | --- | --- | --- | --- | --- |
+| Create candidates, twice a day | 62 | 124 | 124 | 372 | 6 |
+| Export Approved records, daily | 31 | 31 | 93 | 372 | 12 |
+| Cleanup, weekly | 5 | 40 | 50 | 110 | 22 |
+| **Total** | | **195** | **267** | **854** | |
+
+- **Expected:** every run has a candidate, and Airtable holds up to 100 Approved records and 200 records in total.
+- **Busiest:** every run creates 4 candidates, all are approved within a day, and the cleanup keeps up.
+- **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps.
+- **Not included:** extra runs by hand, and anything else that uses the workspace's API.
+- **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
+
 ## 2. Secrets: where they live, how to add and rotate them
+
+| Secret | Where it lives |
+| --- | --- |
+| `AIRTABLE_TOKEN` | GitHub repository secret, and the local `.env` file |
+| `AIRTABLE_BASE_ID` | The same two places. It can't open the base by itself, but keep it out of the repo |
+
+`.env` is ignored by git. The code reads both values from the environment and does not load `.env` by itself yet. Never put either one in a shell profile or export it in a terminal.
+
+### Creating the Airtable token
+
+1. Open [airtable.com/create/tokens](https://airtable.com/create/tokens) and create a token for the pipeline. Don't reuse the one from `scripts/setup_airtable.py`: it can change the table's structure, so delete it once setup is done.
+2. Add two scopes only: `data.records:read` and `data.records:write`.
+3. Give it access to the Botsourced base only.
+4. Copy the token. Airtable shows it only once.
+5. Add both secrets from the repo folder. Each command asks for the value, so it stays out of your shell history:
+
+```sh
+gh secret set AIRTABLE_TOKEN
+gh secret set AIRTABLE_BASE_ID
+```
+
+The base ID starts with `app` and is in the base's web address.
+
+### Rotating the Airtable token
+
+Some Airtable accounts set a token expiry at creation; check the token list. If an expiry is set, rotate before it. Either way, rotate the token every 90 days.
+
+If the token may have leaked, rotate it straight away.
+
+To rotate it:
+
+1. On [airtable.com/create/tokens](https://airtable.com/create/tokens), open the token's **…** menu and choose **Regenerate token**. The old value stops working, and the scopes stay the same.
+2. Run `gh secret set AIRTABLE_TOKEN` and paste the new value.
+3. Update `.env` if you use it.
+
+To cut off access completely, choose **Delete token** instead.
 
 ## 3. Cost and secrets rules
 
@@ -114,6 +169,30 @@ The collector reads free, public files from four states:
 - **Late notices:** states can publish a notice weeks after its date, so runs should look back several weeks.
 - **Files change:** states replace these files. Each record keeps the fetch date and the file's SHA-256, but the project doesn't keep a copy of the file.
 - **When a state fails:** its site is down, is blocking us, or has changed its format. Fix the parser, or remove the state. Never disguise the client to get past a block.
+
+### Airtable
+
+`src/airtable.py` creates `Pending` candidates, reads `Approved` records and runs the weekly cleanup. It never sets a record to `Approved`.
+
+**`data/entries.csv` in git is the permanent record. Airtable is only the review queue**, because the Free plan holds 1,000 records. The weekly cleanup makes room by deleting:
+
+| Status | Deleted when | Setting |
+| --- | --- | --- |
+| `Rejected` | Created at least 7 days ago, and its Candidate ID is not in the last commit's `data/entries.csv` | `AIRTABLE_REJECTED_MIN_DAYS` |
+| `Approved` | Created at least 30 days ago, and its Candidate ID is in the last commit's `data/entries.csv` | `AIRTABLE_APPROVED_MIN_DAYS` |
+
+- **Never deleted:** `Pending` records, and any record without a valid Candidate ID. Delete those by hand if you don't need them.
+- **Ages count from creation.** Airtable doesn't store when a record was reviewed, so one rejected late can go at the next cleanup.
+- **Rejections are not published.** `data/seen.csv` stops them from coming back.
+- **The export appends and never rebuilds.** A published entry leaves Airtable after about 30 days, so rebuilding `data/entries.csv` from Airtable would lose it. The file needs a `Candidate ID` column with a valid ID in every row, or the cleanup stops with an error.
+- **Withdrawing a published entry:** set its Airtable record to `Rejected`. The export removes the row from `data/entries.csv`, and the cleanup keeps the record, with a warning, until the row is gone from the last commit. `src/export.py` isn't built yet, so for now remove the row by hand.
+- **After a record has left Airtable,** correct or remove the entry in `data/entries.csv` itself.
+- **At most 100 deletions per cleanup,** oldest first. The rest wait a week.
+- **Record warning:** at 800 records or more after a cleanup, it returns a warning for the run log. Review the `Pending` records first. The count is taken weekly and covers the `Entries` table only. The 1,000 limit covers every table in the base, so delete any others.
+- **When the base is full,** Airtable refuses new records and the run fails.
+- **Duplicates:** the Candidate ID is made from the company name and layoff month, so two layoffs by one company in one month count as one.
+- **Edited records:** the export checks every Approved record again and reports any that break the rules, with the record ID and reason. Don't edit `Candidate ID`.
+- **HTTP 429:** the code waits 31 seconds and tries once more. A second 429 means requests came too fast or the monthly calls are used up. Airtable's answer doesn't say which.
 
 ### GDELT news
 
