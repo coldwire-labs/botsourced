@@ -1,4 +1,4 @@
-"""Airtable client: creates Pending candidates, reads Approved records, and cleans up weekly.
+"""Airtable client: creates Pending candidates, reads reviewed records, and cleans up weekly.
 
 The code never sets a record to Approved. Only a person does.
 
@@ -153,8 +153,14 @@ class CreateResult:
 
 
 @dataclass
-class ApprovedResult:
+class ReviewedResult:
+    # Approved records that passed every check.
     records: list[ApprovedRecord] = field(default_factory=list)
+    # The Airtable record ID behind each of them, by Candidate ID.
+    record_ids: dict[str, str] = field(default_factory=dict)
+    # Candidate IDs of Rejected records.
+    rejected_ids: set[str] = field(default_factory=set)
+    # Records of either status that can't be used.
     rejections: list[Rejection] = field(default_factory=list)
 
 
@@ -442,6 +448,8 @@ def candidate_id(company: str, layoff_date: date) -> str:
 def check_entry(entry: Entry, today: date) -> None:
     """Raise a ValueError if an entry breaks the entry rules."""
     check_text(entry.company, "company", MAX_NAME_LENGTH)
+    if not name_words(entry.company):
+        raise InvalidRecordError("company has no name")
     check_text(entry.speaker, "speaker", MAX_SPEAKER_LENGTH)
     check_quote(entry.quote)
     check_date(entry.statement_date.isoformat(), entry.layoff_date, today)
@@ -624,22 +632,40 @@ def _find_existing(candidate_ids: Iterable[str], client: AirtableClient) -> set[
     return wanted & {str(record.fields.get(config.FIELD_CANDIDATE_ID)) for record in records}
 
 
-def read_approved(client: AirtableClient, today: date | None = None) -> ApprovedResult:
-    """Return every Approved record that passes the entry rules, and why any others don't."""
+def read_reviewed(client: AirtableClient, today: date | None = None) -> ReviewedResult:
+    """Return the Approved records that pass the entry rules, and the IDs of the Rejected ones.
+
+    One query reads both. A Rejected record needs only a valid Candidate ID, so an entry can be
+    withdrawn whatever else is wrong with it. If the two disagree about an ID, Rejected wins.
+    """
     today = today or datetime.now(UTC).date()
-    formula = f"{{{config.FIELD_STATUS}}}={escape_text(APPROVED)}"
-    records = list(client.list_records(EXPORT_FIELDS, formula))
-    uses = Counter(str(record.fields.get(config.FIELD_CANDIDATE_ID)) for record in records)
-    result = ApprovedResult()
+    tests = (f"{{{config.FIELD_STATUS}}}={escape_text(value)}" for value in (APPROVED, REJECTED))
+    records = list(client.list_records(EXPORT_FIELDS, f"OR({', '.join(tests)})"))
+    result = ReviewedResult()
+    others: list[Record] = []
     for record in records:
+        if record.fields.get(config.FIELD_STATUS) != REJECTED:
+            others.append(record)
+            continue
+        identifier = record.fields.get(config.FIELD_CANDIDATE_ID)
+        if isinstance(identifier, str) and CANDIDATE_ID.fullmatch(identifier):
+            result.rejected_ids.add(identifier)
+        else:
+            reason = "Rejected, but its Candidate ID is missing or malformed"
+            result.rejections.append(Rejection(record.record_id, reason))
+    uses = Counter(str(record.fields.get(config.FIELD_CANDIDATE_ID)) for record in others)
+    for record in others:
         try:
             approved = from_fields(record.fields, today)
+            if approved.candidate_id in result.rejected_ids:
+                raise InvalidRecordError("a Rejected record has the same Candidate ID")
             if uses[approved.candidate_id] > 1:
                 raise InvalidRecordError("another Approved record has the same Candidate ID")
         except ValueError as error:
             result.rejections.append(Rejection(record.record_id, str(error)))
         else:
             result.records.append(approved)
+            result.record_ids[approved.candidate_id] = record.record_id
     return result
 
 
