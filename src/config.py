@@ -78,3 +78,55 @@ VERIFY_TOTAL_SECONDS = 30.0
 VERIFY_MAX_REDIRECTS = 3
 VERIFY_MAX_ATTEMPTS = 2
 VERIFY_BACKOFF_SECONDS = 2.0
+
+# Airtable. The Free plan allows 1,000 calls per workspace per month, 1,000 records per base
+# and 5 requests per second. Raising a limit needs an update to the budget in docs/SETUP.md.
+AIRTABLE_URL = "https://api.airtable.com/v0"
+AIRTABLE_TABLE = "Entries"
+AIRTABLE_MAX_REQUESTS_PER_SECOND = 4
+# Airtable's own limits for one request.
+AIRTABLE_BATCH_SIZE = 10
+AIRTABLE_PAGE_SIZE = 100
+# Hard caps for each job. Every attempt counts, including retries.
+AIRTABLE_MAX_REQUESTS_CREATE = 6
+AIRTABLE_MAX_REQUESTS_EXPORT = 12
+AIRTABLE_MAX_REQUESTS_CLEANUP = 22
+AIRTABLE_MAX_ATTEMPTS = 2
+# Airtable refuses everything for 30 seconds after a 429.
+AIRTABLE_RATE_LIMIT_SECONDS = 31.0
+AIRTABLE_BACKOFF_SECONDS = 5.0
+AIRTABLE_TIMEOUT_SECONDS = 30
+AIRTABLE_DOWNLOAD_SECONDS = 60
+AIRTABLE_MAX_BYTES = 5_000_000
+
+# Weekly cleanup. Ages are counted from the day a record was created.
+AIRTABLE_REJECTED_MIN_DAYS = 7
+AIRTABLE_APPROVED_MIN_DAYS = 30
+AIRTABLE_MAX_DELETES_PER_CLEANUP = 100
+AIRTABLE_RECORD_LIMIT = 1_000
+AIRTABLE_RECORD_WARNING = 800
+
+# The permanent public record, as a path from the top of the repo.
+ENTRIES_CSV = "data/entries.csv"
+
+# Airtable field names. They must match scripts/setup_airtable.py exactly.
+FIELD_COMPANY = "Company"
+FIELD_QUOTE = "Statement Quote"
+FIELD_SPEAKER = "Speaker"
+FIELD_STATEMENT_DATE = "Statement Date"
+FIELD_STATEMENT_URL = "Statement URL"
+FIELD_LAYOFF_DATE = "Layoff Date"
+FIELD_EMPLOYEES = "Employees Cut"
+FIELD_WORKFORCE = "% of Workforce"
+FIELD_LAYOFF_URL = "Layoff URL"
+FIELD_LAYOFF_SOURCE = "Layoff Source"
+FIELD_AI_CONFIRMED = "Confirmed AI-Related"
+FIELD_AI_URL = "AI Statement URL"
+FIELD_STATUS = "Status"
+FIELD_CANDIDATE_ID = "Candidate ID"
+FIELD_CONFIDENCE = "Confidence"
+FIELD_NOTES = "Reviewer Notes"
+# A formula added by hand after setup. Never written.
+FIELD_GAP = "Gap (weeks)"
+
+LAYOFF_SOURCES = ("SEC 8-K", "WARN notice", "Company statement", "News")
