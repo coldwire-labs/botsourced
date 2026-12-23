@@ -1,0 +1,15 @@
+{
+  "job": "export",
+  "started_at": "2026-12-23T21:52:52Z",
+  "finished_at": "2026-12-23T21:52:52Z",
+  "exit_code": 0,
+  "errors": [],
+  "warnings": [],
+  "airtable_calls": 1,
+  "added": [
+    "4ee15491814495d871a44decc16aeccf"
+  ],
+  "withdrawn": [],
+  "rejections": [],
+  "row_count": 1
+}
