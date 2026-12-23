@@ -1,0 +1,122 @@
+# CLAUDE.md
+
+Project context for Claude Code. Read this before every task in this repo.
+
+## What this project is
+
+An open source tracker that pairs a company's public "human-first" statement with a layoff that followed it, with both sides sourced and dated. It is maintained by Coldwire Labs. The public table shows: company, the statement, who said it, when, the layoff date, headcount, % of workforce, the gap in weeks, and whether the company itself tied the cuts to AI.
+
+The tracker does not argue. It puts the statement next to the action and links both sources. Accuracy is the entire product. One wrong entry that names a real company does more damage than ten missed entries.
+
+Project name: Botsourced. GitHub: `coldwire-labs/botsourced`. Public site: `https://coldwire-labs.github.io/botsourced` (GitHub Pages). Tagline: "What companies said about people, next to what they did." Keep the name in `config.py` and nowhere else in code.
+
+Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement made within 12 months before the layoff.
+
+## How to work in this repo
+
+- Do only the task asked. If a task needs a design decision that is not covered here, stop and ask instead of guessing.
+- Never add a dependency without asking first. Prefer the standard library.
+- Never run `git push`. A maintainer reviews and pushes every change.
+
+## Architecture
+
+Twice-daily GitHub Actions job:
+
+1. Collect new layoff events: SEC EDGAR 8-K Item 2.05, WARN notices (`warn-scraper`), GDELT DOC 2.0 news.
+2. Dedup on company + layoff month against `data/seen.csv`.
+3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff.
+4. `verify.py` fetches both pages and checks the quote appears verbatim, dates parse, the statement predates the layoff, and the headcount appears in the layoff source.
+5. A candidate is created only if both sources verify. Everything else is discarded and logged with a reason.
+6. Top 5 candidates per run go to Airtable as `Pending`. The run log is written to `logs/runs/`.
+7. A daily export writes `Approved` Airtable records to `data/entries.csv`.
+8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
+
+## Repo layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/config.py` | Constants: names, limits, model IDs, field names. No secrets |
+| `src/collect_edgar.py` | 8-K Item 2.05 filings from the EDGAR daily index |
+| `src/collect_warn.py` | WARN notices via warn-scraper |
+| `src/collect_gdelt.py` | Layoff news from the GDELT DOC API |
+| `src/match.py` | Claude API search for the human-first statement |
+| `src/verify.py` | Deterministic checks, no LLM |
+| `src/airtable.py` | Airtable client: batched creates, weekly Rejected cleanup |
+| `src/export.py` | Approved records to `data/entries.csv` |
+| `src/run.py` | Pipeline entry point |
+| `site/` | Public static site for GitHub Pages |
+| `data/` | `entries.csv`, `seen.csv`, `rejected.csv` |
+| `logs/runs/` | One JSON log per run |
+| `tests/` | pytest |
+
+## External services: rules
+
+**SEC EDGAR**
+- Every request sends `User-Agent: Botsourced corrections@coldwirelabs.com`.
+- Stay under 10 requests per second. Use 5 to be safe.
+
+**GDELT DOC 2.0**
+- Endpoint `https://api.gdeltproject.org/api/v2/doc/doc`, `format=json`, `maxrecords` up to 250. Window is the last 3 months.
+- No published rate limit. Wait at least 5 seconds between requests.
+
+**Claude API**
+- Model IDs live in `config.py`. Default: `claude-haiku-5-5` for search and extraction. A second, independent check with the current Sonnet model (`claude-sonnet-5-6` as of December 2026) is planned but off at launch.
+- Web search costs $10 per 1,000 searches. Hard cap: 3 searches per company, 5 companies per run.
+- Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
+
+**Airtable**
+- Free plan: 1,000 records per base, 1,000 API calls per month, 5 requests per second.
+- Batch writes in groups of 10. Never list the whole table to dedup; `data/seen.csv` is the dedup source.
+- Expected use: under 250 calls a month. Log the call count per run.
+
+## Airtable schema (field names are exact)
+
+Table `Entries`:
+`Company`, `Statement Quote`, `Speaker`, `Statement Date`, `Statement URL`, `Layoff Date`, `Employees Cut`, `% of Workforce`, `Gap (weeks)` (formula, read only), `Layoff URL`, `Layoff Source` (SEC 8-K, WARN notice, Company statement, News), `Confirmed AI-Related` (checkbox), `AI Statement URL`, `Status` (Pending, Approved, Rejected), `Candidate ID`, `Confidence`, `Reviewer Notes`.
+
+The code never writes `Approved`. Only a human does.
+
+## Entry rules (enforce in code)
+
+- Primary sources only: the company's own site, filing or press release, a named exec on record, a WARN notice, an SEC filing. Never social media commentary.
+- Quote under 15 words, verbatim, and found on the fetched page.
+- Statement date must be before the layoff date, and no more than 12 months before.
+- `Confirmed AI-Related` is set only when the company or an exec ties the cuts to AI on record, with `AI Statement URL` filled. Never from analyst or press inference.
+- Compute the gap in code and compare it with Airtable's formula result when reading back.
+
+## Security rules
+
+- No secrets in code, logs, commits or test fixtures. Secrets come only from environment variables: `AIRTABLE_TOKEN`, `AIRTABLE_BASE_ID`.
+- **The Claude API uses Workload Identity Federation, not an API key.** In GitHub Actions, the workflow requests GitHub's OIDC token (`permissions: id-token: write`, audience `https://api.anthropic.com`), writes it to the file named by `ANTHROPIC_IDENTITY_TOKEN_FILE`, and the Anthropic SDK exchanges it for a short-lived access token. The federation rule only accepts tokens from `coldwire-labs/botsourced` on `main`, so forks and pull requests can't use it. Follow https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions exactly. The rule, organization, service account and workspace IDs are not secrets; they are stored as GitHub Actions **variables** (`vars.ANTHROPIC_FEDERATION_RULE_ID`, `vars.ANTHROPIC_ORGANIZATION_ID`, `vars.ANTHROPIC_SERVICE_ACCOUNT_ID`, `vars.ANTHROPIC_WORKSPACE_ID`) and passed to the job as env.
+  The rule only accepts `event_name` of `schedule` or `workflow_dispatch`, from `coldwire-labs/botsourced` on `refs/heads/main`. A `push`-triggered job will be rejected by design. Never add an `ANTHROPIC_API_KEY` secret. For local runs, sign in with the `ant` CLI; never ask for a key. The federation rule issues 10-minute tokens, so fetch the GitHub OIDC token right before the Claude API step (not at job start), and if a Claude call fails with an auth error, fetch a fresh OIDC token once and retry.
+- Never read, print or edit `.env`. Use `.env.example` for documentation.
+- Workflows: default `permissions: contents: read`; grant `contents: write` only in the job that commits. Never use `pull_request_target`. Pin third-party actions to a full commit SHA.
+- Validate and escape everything from external sources before writing it to Airtable, CSV or logs.
+- Fetch only `http` and `https` URLs. Set timeouts on every request.
+- This repo is public. Never commit personal details about maintainers (finances, personal emails, machine details, private notes) or account IDs such as the Airtable base ID. Those live outside the repo.
+
+## Cost and secrets rules
+
+- **The Claude API has no stored key** (Workload Identity Federation, above). The Airtable token lives only in the local `.env` file (gitignored) and in GitHub repository secrets.
+- **Never suggest putting a key in a shell profile** (`~/.zshrc`, `~/.bash_profile`) or exporting one in a terminal. Load `.env` with a small loader in `config.py`, without adding a dependency.
+- **Never print, log or echo a secret**, not even partially, and never put one in a test, fixture, commit message or error message.
+- **Anything that adds cost needs maintainer approval first:** a paid service, higher API spend, a paid GitHub feature.
+- **Stay inside free tiers:** Airtable Free (1,000 records, 1,000 API calls per month), GitHub Actions and Pages for public repos. Flag any change that would push usage toward a limit before making it.
+
+## Setup guide (keep it current)
+
+Maintain `docs/SETUP.md` as the single setup and operations guide for maintainers and contributors. Whenever a change adds or alters a setup step, a secret, a permission, a cost, or a guardrail, update `docs/SETUP.md` in the same change. It must always cover:
+
+1. Accounts needed and what each costs.
+2. Where each secret lives, how to add it (`gh secret set NAME`), and how to rotate it.
+3. The cost and secrets rules above, in plain language.
+4. Repo security settings: secret scanning and push protection on, Actions read-only by default, approval required for outside contributors, ruleset on `main`.
+5. How to run tests and the pipeline locally.
+6. Known limits: GitHub disables scheduled workflows in public repos after 60 days without activity; scheduled runs can be delayed; Airtable free plan limits.
+
+## Code standards
+
+- Python 3.12 or newer. Type hints everywhere, small functions.
+- `pytest` for tests. Every module ships with tests, and network calls are mocked in tests.
+- Fail loudly: a run that hits an error exits non-zero so GitHub emails the maintainers.
+- Plain, readable code over clever code. This repo is public and contributors will read it.
