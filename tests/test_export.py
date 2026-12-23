@@ -6,7 +6,7 @@ import json
 import os
 import random
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,14 +27,15 @@ from tests.test_airtable import (
 )
 
 HEADER = (
-    "Company,Statement Quote,Speaker,Statement Date,Statement URL,Layoff Date,Employees Cut,"
+    "Company,Statement Quote,Speaker,Statement Date,Statement URL,Layoff Announced,"
+    "Layoff Date,Employees Cut,"
     "% of Workforce,Gap (weeks),Layoff URL,Layoff Source,Confirmed AI-Related,AI Statement URL,"
     "Candidate ID"
 )
 ACME_ID = airtable.candidate_id("Acme Rockets Inc", date(2026, 12, 1))
 ACME_LINE = (
     "Acme Rockets Inc,People are at the heart of everything we do,"
-    '"Jo Example, CEO",2026-06-01,https://www.example.com/statement,2026-12-01,120,,26,'
+    '"Jo Example, CEO",2026-06-01,https://www.example.com/statement,2026-12-01,2026-12-10,120,,26,'
     f"https://www.example.com/layoff,WARN notice,false,,{ACME_ID}"
 )
 REAL_EXPORT = export.export
@@ -51,7 +52,8 @@ def approved(company: str = "Acme Rockets Inc", **changes: Any) -> dict[str, Any
     """Return an Approved record's fields. Changes are made by the reviewer, after creation."""
     entry = replace(ENTRY, company=company)
     fields = airtable.to_fields(Candidate(entry), TODAY) | {"Status": "Approved"} | changes
-    days = date.fromisoformat(fields["Layoff Date"]) - date.fromisoformat(fields["Statement Date"])
+    announced = date.fromisoformat(fields["Layoff Announced"])
+    days = announced - date.fromisoformat(fields["Statement Date"])
     return {"Gap (weeks)": days.days // 7} | fields
 
 
@@ -72,6 +74,19 @@ def ids_in(path: Path) -> list[str]:
 def test_the_committed_file_starts_with_the_header() -> None:
     assert export.HEADER == HEADER
     assert export.ENTRIES_PATH.read_bytes().split(b"\n")[0] == HEADER.encode()
+
+
+def test_the_committed_rows_are_what_the_export_would_write() -> None:
+    today = datetime.now(UTC).date()
+    for record in export.read_entries(export.ENTRIES_PATH, today):
+        assert not record.entry.quote.endswith((",", ";"))
+
+
+def test_the_old_format_stops_the_export(path: Path) -> None:
+    old = HEADER.replace("Layoff Announced,", "")
+    path.write_text(f"{old}\n")
+    with pytest.raises(export.ExportError, match="line 1: the header"):
+        run(path, approved())
 
 
 def test_exact_bytes(path: Path) -> None:
@@ -252,7 +267,7 @@ def test_rejected_wins_over_approved(path: Path) -> None:
         (f"{HEADER.replace('Speaker', 'Name')}\n", "line 1: the header"),
         (f"{HEADER}\n{ACME_LINE}", "doesn't end with a line break"),
         (f"{HEADER}\n{ACME_LINE}\n\n", "line 3: has 0 cells"),
-        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 15 cells"),
+        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 16 cells"),
         (f"{HEADER}\n{ACME_LINE}\n{ACME_LINE}\n", "line 3: an earlier row has the same"),
         (f'{HEADER}\n"{ACME_LINE}\n', "line 2: not valid CSV"),
     ],
@@ -279,6 +294,9 @@ def test_a_damaged_file_stops_the_export(path: Path, text: str, message: str) ->
         (",120,,", ",120,0.123,", "% of Workforce is not a number"),
         (",120,,", ",120,999.9,", "% of workforce is not between"),
         (",26,", ",25,", "Gap \\(weeks\\) is not what"),
+        (",26,", ",27,", "Gap \\(weeks\\) is not what"),  # From Layoff Date.
+        (",2026-12-01,", ",,", "Layoff Announced is not YYYY-MM-DD"),
+        (",2026-12-01,", ",2026-12-23,", "Layoff Announced is in the future"),
         (",false,", ",FALSE,", "Confirmed AI-Related is not"),
         (",false,", ",true,", "without an AI statement URL"),
         ("https://www.example.com/layoff", "javascript:alert(1)", "layoff: URL is not https"),

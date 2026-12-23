@@ -59,6 +59,7 @@ EXPORT_FIELDS = (
     config.FIELD_SPEAKER,
     config.FIELD_STATEMENT_DATE,
     config.FIELD_STATEMENT_URL,
+    config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
     config.FIELD_WORKFORCE,
@@ -112,6 +113,7 @@ class Entry:
     speaker: str
     statement_date: date
     statement_url: str
+    layoff_announced: date
     layoff_date: date
     layoff_url: str
     layoff_source: str
@@ -135,7 +137,8 @@ class Candidate:
 class ApprovedRecord:
     entry: Entry
     candidate_id: str
-    # Computed here in whole weeks, and checked against Airtable's formula.
+    # From the statement to the layoff's announcement, in whole weeks. Computed here, and checked
+    # against Airtable's formula.
     gap_weeks: int
 
 
@@ -479,7 +482,9 @@ def check_entry(entry: Entry, today: date) -> None:
         raise InvalidRecordError("company has no name")
     check_text(entry.speaker, "speaker", MAX_SPEAKER_LENGTH)
     check_quote(entry.quote)
-    check_date(entry.statement_date.isoformat(), entry.layoff_date, today)
+    check_date(entry.statement_date.isoformat(), entry.layoff_announced, today)
+    if entry.layoff_announced > today:
+        raise InvalidRecordError(f"{config.FIELD_LAYOFF_ANNOUNCED} is in the future")
     _check_source_url(entry.statement_url, "statement")
     _check_source_url(entry.layoff_url, "layoff")
     if entry.layoff_source not in config.LAYOFF_SOURCES:
@@ -534,6 +539,7 @@ def to_fields(candidate: Candidate, today: date) -> dict[str, Any]:
         config.FIELD_SPEAKER: entry.speaker,
         config.FIELD_STATEMENT_DATE: entry.statement_date.isoformat(),
         config.FIELD_STATEMENT_URL: entry.statement_url,
+        config.FIELD_LAYOFF_ANNOUNCED: entry.layoff_announced.isoformat(),
         config.FIELD_LAYOFF_DATE: entry.layoff_date.isoformat(),
         config.FIELD_EMPLOYEES: entry.employees_cut,
         config.FIELD_WORKFORCE: None if fraction is None else round(fraction, 3),
@@ -565,6 +571,7 @@ def from_fields(fields: Mapping[str, Any], today: date) -> ApprovedRecord:
         speaker=_text(fields, config.FIELD_SPEAKER),
         statement_date=_date(fields, config.FIELD_STATEMENT_DATE),
         statement_url=_text(fields, config.FIELD_STATEMENT_URL),
+        layoff_announced=_date(fields, config.FIELD_LAYOFF_ANNOUNCED),
         layoff_date=_date(fields, config.FIELD_LAYOFF_DATE),
         layoff_url=_text(fields, config.FIELD_LAYOFF_URL),
         layoff_source=_text(fields, config.FIELD_LAYOFF_SOURCE),
@@ -599,7 +606,7 @@ def _check_gap(entry: Entry, formula: Any) -> int:
 
     Airtable returns whole weeks but doesn't document how it rounds, so either way is accepted.
     """
-    days = (entry.layoff_date - entry.statement_date).days
+    days = (entry.layoff_announced - entry.statement_date).days
     if type(formula) not in (int, float) or not abs(formula - days / 7) < 1:
         raise InvalidRecordError(f"{config.FIELD_GAP} is missing or disagrees with the dates")
     return days // 7

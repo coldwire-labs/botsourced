@@ -10,6 +10,7 @@ FIELDS = [
     {"name": "Speaker", "type": "singleLineText"},
     {"name": "Statement Date", "type": "date", "options": ISO_DATE},
     {"name": "Statement URL", "type": "url"},
+    {"name": "Layoff Announced", "type": "date", "options": ISO_DATE},
     {"name": "Layoff Date", "type": "date", "options": ISO_DATE},
     {"name": "Employees Cut", "type": "number", "options": {"precision": 0}},
     {"name": "% of Workforce", "type": "percent", "options": {"precision": 1}},
@@ -40,7 +41,7 @@ def main():
     except urllib.error.HTTPError as e:
         print(f"Airtable refused (HTTP {e.code}): {e.read().decode(errors='replace')}"); return 1
     print(f"Created table '{result['name']}' with {len(result['fields'])} fields.")
-    print("Now add field 'Gap (weeks)', type Formula: DATETIME_DIFF({Layoff Date}, {Statement Date}, 'weeks')")
+    print("Now add field 'Gap (weeks)', type Formula: DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')")
     return 0
 
 sys.exit(main())

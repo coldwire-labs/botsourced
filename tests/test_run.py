@@ -461,6 +461,68 @@ def test_notices_from_one_state_are_added_up_and_flagged() -> None:
     assert "30 employees, layoff date 2027-01-20" in text
 
 
+def test_the_earliest_notice_date_is_the_announcement() -> None:
+    late = notice(layoff_date=date(2027, 1, 5))
+    early = notice(layoff_date=date(2027, 1, 20), notice_date=TODAY - timedelta(days=9))
+    (lead,) = run.warn_leads([late, early])
+    assert (lead.layoff_announced, lead.layoff_date) == (early.notice_date, late.layoff_date)
+    # The search uses the announcement, not the day the layoff takes effect.
+    sent = json.loads(match.build_request(lead.event)["messages"][0]["content"])
+    assert sent["statement_must_be_before"] == early.notice_date.isoformat()
+
+
+PDF = "https://fortress.wa.gov/esd/file/WARN/Public/DownloadFile.aspx?file=1.pdf"
+
+
+def washington(**changes: Any) -> Notice:
+    base = notice(state="WA", source_url=collect_warn.WA_PAGE, pdf_url=PDF)
+    return replace(base, details="location: Everett; type: Layoff, Permanent", **changes)
+
+
+def test_a_washington_pdf_is_the_layoff_url_and_the_page_is_noted() -> None:
+    (lead,) = run.warn_leads([washington()])
+    assert lead.layoff_url == PDF
+    text = "\n".join(lead.notes)
+    assert collect_warn.WA_PAGE in text and "shows only the newest notices" in text
+    assert lead.notes[-1] == (
+        f"- Notice received {TODAY}: 120 employees, layoff date {LAYOFF_DAY}; "
+        f"location: Everett; type: Layoff, Permanent; PDF: {PDF}"
+    )
+
+
+def test_washington_without_a_pdf_keeps_the_page() -> None:
+    (lead,) = run.warn_leads([washington(pdf_url="")])
+    assert lead.layoff_url == collect_warn.WA_PAGE
+    assert "PDF" not in "\n".join(lead.notes)
+
+
+def test_one_pdf_of_several_notices_is_flagged() -> None:
+    other = f"{PDF}&download=1"
+    (lead,) = run.warn_leads([washington(), washington(employees=40, pdf_url=other)])
+    assert (lead.layoff_url, lead.employees) == (PDF, 160)
+    text = "\n".join(lead.notes)
+    assert "CHECK: Layoff URL is one of these notices" in text and other in text
+
+
+def test_an_earlier_second_source_is_flagged() -> None:
+    official = run.merge_leads(run.warn_leads([notice()]), report())
+    earlier = TODAY - timedelta(days=2)
+    lead = run.Lead("Acme Rockets", earlier, earlier, NEWS_URL, "News", 5000)
+    (main,) = run.fold_discoveries(official, [lead], [])
+    assert main.layoff_announced == TODAY
+    assert "this is earlier than Layoff Announced" in main.notes[-1]
+
+
+def test_a_statement_after_a_late_notices_layoff_is_flagged() -> None:
+    # The statement is 60 days old.
+    for days, flagged in ((61, True), (60, True), (59, False)):
+        (lead,) = run.warn_leads([notice(layoff_date=TODAY - timedelta(days=days))])
+        said = statement(lead.event)
+        checked = verify.Verification(said, verify.Status.VERIFIED, "", said.url, NOW)
+        made = run.to_candidate(lead, said, checked)
+        assert ("made on or after Layoff Date" in made.reviewer_notes) is flagged
+
+
 def test_the_state_with_the_most_employees_is_used() -> None:
     texas = notice(employees=500, state="TX", source_url="https://www.twc.texas.gov/warn")
     (lead,) = run.warn_leads([notice(), texas])
@@ -501,6 +563,7 @@ def test_an_8k_uses_a_clear_headcount_and_is_always_flagged() -> None:
     (lead,) = run.edgar_leads([filing(), filing(excerpt="Exit costs were recorded.")], item)
     assert (lead.employees, lead.layoff_source, lead.is_filing_date) == (300, "SEC 8-K", True)
     assert lead.event.layoff_date_is_filing_date
+    assert lead.layoff_announced == lead.layoff_date == TODAY
     text = "\n".join(lead.notes)
     assert "accession 0000000001-26-000001" in text
     assert "Layoff Date is the filing date" in text
@@ -523,7 +586,7 @@ def test_an_8k_and_a_notice_for_the_same_month_become_one_layoff() -> None:
     [(50, None, True), (49, None, False), (None, 0.05, True), (None, 0.049, False)],
 )
 def test_scope(employees: int | None, fraction: float | None, expected: bool) -> None:
-    lead = run.Lead("Acme", TODAY, CA_PAGE, "SEC 8-K", employees, fraction)
+    lead = run.Lead("Acme", TODAY, TODAY, CA_PAGE, "SEC 8-K", employees, fraction)
     assert lead.is_in_scope is expected
 
 
@@ -563,6 +626,7 @@ def test_a_discovery_becomes_a_flagged_candidate(world: World) -> None:
         NEWS_URL,
         5000,
     )
+    assert row["Layoff Announced"] == row["Layoff Date"] == TODAY.isoformat()
     assert row["Status"] == "Pending"
     assert discover.NEWS_CHECK in row["Reviewer Notes"]
     log = world.log()

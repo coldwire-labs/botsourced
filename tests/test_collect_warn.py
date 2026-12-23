@@ -8,6 +8,7 @@ import socket
 import urllib.error
 import urllib.request
 import urllib.response
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -126,8 +127,8 @@ def north_carolina(*rows: str) -> bytes:
     return "\r\n".join([NC_HEADER, *rows]).encode()
 
 
-def washington(*rows: tuple[str, ...]) -> bytes:
-    cells = ("".join(f"<td>{cell}</td>" for cell in (*row, "<img>")) for row in rows)
+def washington(*rows: tuple[str, ...], last: str = "<img>") -> bytes:
+    cells = ("".join(f"<td>{cell}</td>" for cell in (*row, last)) for row in rows)
     body = "".join(f"<tr>{row}</tr>" for row in cells)
     table = f"<table>{WA_PAGER}{WA_HEADER}{body}{WA_PAGER}</table>"
     return f"<html><table><tr><td>Search {table}</td></tr></table></html>".encode()
@@ -197,7 +198,10 @@ def test_collects_every_field_from_every_state() -> None:
         notice("Bluebonnet Widgets", "TX", 75, warn.TX_PAGE, texas(TX_ROW)),
         notice("Prairie Gears", "IL", 90, warn.IL_PAGE, illinois([IL_ROW], [IL_EVENT])),
         notice("Pine Mills, Inc.", "NC", 1200, NC_PAGE, north_carolina(NC_ROW)),
-        notice("Evergreen Kites & Co", "WA", 108, warn.WA_PAGE, washington(WA_ROW)),
+        replace(
+            notice("Evergreen Kites & Co", "WA", 108, warn.WA_PAGE, washington(WA_ROW)),
+            details="location: Fife; type: Closure, Permanent",
+        ),
         notice("Hudson Lamps, LLC", "NY", 57, warn.NY_PAGE, new_york(NY_ROW)),
     ]
     assert len(fake.requests) == 9
@@ -591,6 +595,61 @@ def test_washington_warns_when_every_row_is_recent() -> None:
 )
 def test_washington_fails_when_the_page_has_changed(page: bytes, reason: str) -> None:
     assert reason in failure(collect(wa=page))
+
+
+WA_PDF = "/esd/file/WARN/Public/DownloadFile.aspx?file=123.pdf&amp;download=1"
+WA_PDF_URL = "https://fortress.wa.gov" + WA_PDF.replace("&amp;", "&")
+
+
+def wa_notice(last: str) -> warn.Notice:
+    (found,) = [n for n in collect(wa=washington(WA_ROW, last=last)).notices if n.state == "WA"]
+    return found
+
+
+@pytest.mark.parametrize(
+    ("links", "expected"),
+    [
+        ([WA_PDF], WA_PDF_URL),
+        ([WA_PDF, WA_PDF, "javascript:__doPostBack('x')"], WA_PDF_URL),
+        (["/files/Notice%201.PDF"], "https://fortress.wa.gov/files/Notice%201.PDF"),
+        ([], ""),
+        (["/notice.aspx?id=1"], ""),
+        (["https://example.com/1.pdf"], ""),
+        (["https://wa.gov.example.com/1.pdf"], ""),
+        (["http://fortress.wa.gov/1.pdf"], ""),
+        (["https://user@fortress.wa.gov/1.pdf"], ""),
+        (["https://fortress.wa.gov:8443/1.pdf"], ""),
+        (["https://[bad/1.pdf"], ""),
+        (["/a b.pdf"], ""),
+        ([f"/{'a' * 300}.pdf"], ""),
+        (["/1.pdf", "/2.pdf"], ""),
+    ],
+)
+def test_washington_keeps_one_pdf_on_its_own_domain(links: list[str], expected: str) -> None:
+    last = "".join(f'<a href="{link}"><img></a>' for link in links)
+    assert wa_notice(last).pdf_url == expected
+
+
+def test_a_washington_pdf_belongs_to_its_own_row_and_is_not_downloaded() -> None:
+    row = "".join(f"<td>{cell}</td>" for cell in wa_row("Zed Kites", "12/9/2026"))
+    linked = f'<tr>{row}<td><a href="{WA_PDF}">PDF</a></td></tr>'
+    page = washington(WA_ROW).decode().replace(f"</tr>{WA_PAGER}</table>", f"</tr>{linked}</table>")
+    fake = states(wa=page.encode())
+    result = warn.collect(START, END, fake.client, today=END)
+    found = {n.company: n.pdf_url for n in result.notices if n.state == "WA"}
+    assert found == {"Evergreen Kites & Co": "", "Zed Kites": WA_PDF_URL}
+    assert not any("DownloadFile" in request.full_url for request, *_ in fake.requests)
+
+
+def test_washington_details_are_cleaned_short_and_optional() -> None:
+    row = (WA_NAME, "Puget\u200b  Sound" + "x" * 200, "2/8/2027", "108", "", "Layoff", "12/10/2026")
+    (found,) = [n for n in collect(wa=washington(row)).notices if n.state == "WA"]
+    place, kind = found.details.split("; ")
+    assert place.startswith("location: Puget Soundx") and len(place) == len("location: ") + 100
+    assert kind == "type: Layoff"
+    page = washington(WA_ROW).replace(b"Location", b"Place").replace(b"Closure Layoff", b"A")
+    (found,) = [n for n in collect(wa=page).notices if n.state == "WA"]
+    assert found.details == "type: Permanent"
 
 
 # New York

@@ -140,6 +140,9 @@ FIELD_QUOTE = "Statement Quote"
 FIELD_SPEAKER = "Speaker"
 FIELD_STATEMENT_DATE = "Statement Date"
 FIELD_STATEMENT_URL = "Statement URL"
+# When the layoff was announced: a notice, filing or announcement date. The gap starts here.
+FIELD_LAYOFF_ANNOUNCED = "Layoff Announced"
+# When it takes effect.
 FIELD_LAYOFF_DATE = "Layoff Date"
 FIELD_EMPLOYEES = "Employees Cut"
 FIELD_WORKFORCE = "% of Workforce"
