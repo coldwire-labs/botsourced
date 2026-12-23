@@ -1,5 +1,4 @@
 # Finds new candidates and sends them to Airtable for review.
-# There is no schedule yet: docs/SETUP.md has the block to add after testing.
 name: Pipeline
 
 on:
@@ -9,6 +8,11 @@ on:
         description: No Airtable calls and no commits. It still spends Claude credit.
         type: boolean
         default: true
+  schedule:
+    - cron: "17 7 * * *"
+      timezone: "America/New_York"
+    - cron: "17 19 * * *"
+      timezone: "America/New_York"
 
 permissions:
   contents: read

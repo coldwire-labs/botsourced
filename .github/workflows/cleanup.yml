@@ -1,9 +1,11 @@
 # Deletes old reviewed records from Airtable to make room.
-# There is no schedule yet: docs/SETUP.md has the block to add after testing.
 name: Cleanup
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "37 14 * * 0"
+      timezone: "America/New_York"
 
 permissions:
   contents: read

@@ -10,6 +10,13 @@ import pytest
 
 WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml")
+# The cron lines, all in New York time. commit.yml runs only when another workflow calls it.
+SCHEDULES = {
+    "pipeline.yml": ["17 7 * * *", "17 19 * * *"],
+    "export.yml": ["23 12 * * *"],
+    "cleanup.yml": ["37 14 * * 0"],
+    "commit.yml": [],
+}
 
 
 def test_the_expected_workflows_exist() -> None:
@@ -23,7 +30,6 @@ def test_security_rules(name: str) -> None:
     assert "ANTHROPIC_API_KEY" not in text
     # GitHub hides secrets in logs, but not variables, and this repo's logs are public.
     assert not re.search(r"\bvars\b", text)
-    assert "schedule:" not in text
     assert "\npermissions:\n  contents: read\n" in text
     for action in re.findall(r"uses: (.+)", text):
         pinned = re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+", action)
@@ -33,6 +39,38 @@ def test_security_rules(name: str) -> None:
     # GitHub fills these in before the shell sees them, so a script must use env instead.
     for script in re.findall(r"run: \|\n((?: {10}.*\n)+)|run: (.*)", text):
         assert "${{" not in "".join(script)
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_schedules(name: str) -> None:
+    text = WORKFLOWS[name]
+    expected = "".join(
+        f'    - cron: "{cron}"\n      timezone: "America/New_York"\n' for cron in SCHEDULES[name]
+    )
+    triggers = text.split("\non:\n")[1].split("\npermissions:\n")[0]
+    if expected:
+        # The schedule is the last trigger, and it has nothing but these lines.
+        assert triggers.startswith("  workflow_dispatch:\n")
+        assert triggers.endswith(f"\n  schedule:\n{expected}")
+    assert text.count("schedule:") == bool(expected)
+    assert text.count("cron:") == text.count("timezone:") == len(SCHEDULES[name])
+
+
+def test_a_scheduled_pipeline_run_is_a_real_run() -> None:
+    """A scheduled run has no inputs, so inputs.dry_run is empty, which counts as false.
+
+    Each use must therefore mean a real run when it is empty, and a dry run only when it is true.
+    """
+    uses = [line.strip() for line in WORKFLOWS["pipeline.yml"].splitlines() if "inputs." in line]
+    assert uses == [
+        "DRY_RUN: ${{ inputs.dry_run && '1' || '' }}",
+        "AIRTABLE_TOKEN: ${{ !inputs.dry_run && secrets.AIRTABLE_TOKEN || '' }}",
+        "AIRTABLE_BASE_ID: ${{ !inputs.dry_run && secrets.AIRTABLE_BASE_ID || '' }}",
+        "if: ${{ !cancelled() && !inputs.dry_run }}",
+        "if: ${{ !cancelled() && !inputs.dry_run }}",
+    ]
+    # An empty DRY_RUN adds no flag.
+    assert "run: python -m src.run pipeline ${DRY_RUN:+--dry-run}\n" in WORKFLOWS["pipeline.yml"]
 
 
 def test_only_the_commit_job_keeps_git_credentials() -> None:
