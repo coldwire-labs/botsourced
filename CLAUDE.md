@@ -22,7 +22,7 @@ Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement ma
 
 Twice-daily GitHub Actions job:
 
-1. Collect new layoff events: SEC EDGAR 8-K Item 2.05, WARN notices (`warn-scraper`), GDELT DOC 2.0 news.
+1. Collect new layoff events: SEC EDGAR 8-K Item 2.05, WARN notices (state files for CA, TX, IL and NC, read with the standard library), GDELT DOC 2.0 news.
 2. Dedup on company + layoff month against `data/seen.csv`.
 3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff.
 4. `verify.py` fetches both pages and checks the quote appears verbatim, dates parse, the statement predates the layoff, and the headcount appears in the layoff source.
@@ -37,7 +37,8 @@ Twice-daily GitHub Actions job:
 | --- | --- |
 | `src/config.py` | Constants: names, limits, model IDs, field names. No secrets |
 | `src/collect_edgar.py` | 8-K Item 2.05 filings from the EDGAR daily index |
-| `src/collect_warn.py` | WARN notices via warn-scraper |
+| `src/collect_warn.py` | WARN notices from state files: CA, TX, IL, NC |
+| `src/xlsx.py` | Reads cell values from untrusted XLSX files, standard library only |
 | `src/collect_gdelt.py` | Layoff news from the GDELT DOC API |
 | `src/match.py` | Claude API search for the human-first statement |
 | `src/verify.py` | Deterministic checks, no LLM |
@@ -58,6 +59,13 @@ Twice-daily GitHub Actions job:
 **GDELT DOC 2.0**
 - Endpoint `https://api.gdeltproject.org/api/v2/doc/doc`, `format=json`, `maxrecords` up to 250. Window is the last 3 months.
 - No published rate limit. Wait at least 5 seconds between requests.
+
+**State WARN files**
+- California, Texas, Illinois and North Carolina only. Adding a state needs maintainer approval.
+- https only, no redirects off the state's domain, 25 MB per file, timeouts on every request. Never disguise the client; if a state blocks us, drop the state.
+- XLSX is parsed with `zipfile` and `xml.etree`, with limits on unzipped size and rows. Never evaluate formulas or macros.
+- Each record stores the state's official WARN page, the fetch date and the SHA-256 of the exact file read.
+- If one state fails, keep the others' results and exit non-zero.
 
 **Claude API**
 - Model IDs live in `config.py`. Default: `claude-haiku-5-5` for search and extraction. A second, independent check with the current Sonnet model (`claude-sonnet-5-6` as of December 2026) is planned but off at launch.
