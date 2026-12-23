@@ -122,3 +122,32 @@ The collector reads free, public files from four states:
 - **Three months of news:** statements can be up to 12 months older than a layoff, so most have to be found by the Claude search instead.
 - **Rate limits:** GDELT answers HTTP 429 and asks for one request every 5 seconds. In a test in December 2026 it also refused requests sent 40 to 75 seconds apart, so expect some searches to fail.
 - **https only:** articles with `http` links are skipped.
+
+### Source page checks
+
+`src/verify.py` fetches each statement's page and checks it with fixed rules. It uses no account, key or paid service. Its limits are in `src/config.py`:
+
+| Limit | Value | Setting |
+| --- | --- | --- |
+| Page size | 3 MB | `VERIFY_MAX_BYTES` |
+| One network step | 10 seconds | `VERIFY_TIMEOUT_SECONDS` |
+| Whole fetch, with DNS, redirects and the retry | 30 seconds | `VERIFY_TOTAL_SECONDS` |
+| Redirects | 3 | `VERIFY_MAX_REDIRECTS` |
+| Attempts, for temporary failures only | 2 | `VERIFY_MAX_ATTEMPTS` |
+
+| Result | Meaning |
+| --- | --- |
+| `verified` | The quote and company name are on the page |
+| `failed` | The quote is not on the page, or the URL is not safe or allowed to fetch |
+| `unreachable` | No complete, readable page could be fetched, so nothing was checked |
+| `needs_review` | A person must check it: the source is a PDF, the company name is not on the page, or the page redirected to a different domain |
+
+- **What reaches Airtable:** `verified` and `needs_review` results can become `Pending` candidates, with any review reason in `Reviewer Notes`. `failed` and `unreachable` results are only logged.
+- **Meaning is not checked:** code can't tell who said the quote, or whether the text around it changes its meaning. A reviewer must read the page, even for a `verified` result.
+- **Pages built with JavaScript:** only the HTML that the server sends is read. A quote that a script adds later is marked `failed`. So is a page that shows a bot check instead of the article.
+- **Hidden text:** styles are not applied, so text that the page hides with CSS counts as being on the page.
+- **Sites that block bots:** these are `unreachable`. Never disguise the client to get past a block.
+- **PDFs:** the standard library can't read their text reliably, so they are never checked.
+- **Company names:** the full name must appear, apart from a legal ending such as Inc or LLC. Names with a site or "DBA" added, which some WARN notices have, usually need review.
+- **Domains:** `www.` is ignored, and a domain matches its own subdomains. Two different subdomains, such as `news.` and `ir.`, count as different domains and need review.
+- **Private addresses:** a site is refused if any of its addresses is not public. The blocked ranges are listed in `BLOCKED_NETWORKS`.

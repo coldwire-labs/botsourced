@@ -69,3 +69,12 @@ MATCH_BLOCKED_DOMAINS = (
     "x.com",
     "youtube.com",
 )
+
+# Checking source pages. The whole check covers DNS, redirects and the retry.
+VERIFY_USER_AGENT = SEC_USER_AGENT
+VERIFY_MAX_BYTES = 3_000_000
+VERIFY_TIMEOUT_SECONDS = 10.0
+VERIFY_TOTAL_SECONDS = 30.0
+VERIFY_MAX_REDIRECTS = 3
+VERIFY_MAX_ATTEMPTS = 2
+VERIFY_BACKOFF_SECONDS = 2.0

@@ -26,8 +26,8 @@ Twice-daily GitHub Actions job:
 2. Dedup on company + layoff month against `data/seen.csv`.
 3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff.
 4. `verify.py` fetches both pages and checks the quote appears verbatim, dates parse, the statement predates the layoff, and the headcount appears in the layoff source.
-5. A candidate is created only if both sources verify. Everything else is discarded and logged with a reason.
-6. Top 5 candidates per run go to Airtable as `Pending`. The run log is written to `logs/runs/`.
+5. Each source check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only if both sources are `verified` or `needs_review`. If either is `needs_review`, the reason goes in `Reviewer Notes`. If either is `failed` or `unreachable`, nothing goes to Airtable; it is only logged, with the reason.
+6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`.
 7. A daily export writes `Approved` Airtable records to `data/entries.csv`.
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
 
