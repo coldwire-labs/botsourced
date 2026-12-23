@@ -46,6 +46,7 @@ COLUMNS = (
     config.FIELD_SPEAKER,
     config.FIELD_STATEMENT_DATE,
     config.FIELD_STATEMENT_URL,
+    config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
     config.FIELD_WORKFORCE,
@@ -114,6 +115,7 @@ def to_cells(record: ApprovedRecord) -> list[str]:
         entry.speaker,
         entry.statement_date.isoformat(),
         entry.statement_url,
+        entry.layoff_announced.isoformat(),
         entry.layoff_date.isoformat(),
         "" if entry.employees_cut is None else str(entry.employees_cut),
         "" if fraction is None else format_percent(fraction),
@@ -163,6 +165,7 @@ def parse_line(line: str, today: date) -> ApprovedRecord:
         speaker=row[config.FIELD_SPEAKER],
         statement_date=_parse_date(row, config.FIELD_STATEMENT_DATE),
         statement_url=row[config.FIELD_STATEMENT_URL],
+        layoff_announced=_parse_date(row, config.FIELD_LAYOFF_ANNOUNCED),
         layoff_date=_parse_date(row, config.FIELD_LAYOFF_DATE),
         layoff_url=row[config.FIELD_LAYOFF_URL],
         layoff_source=row[config.FIELD_LAYOFF_SOURCE],
@@ -172,7 +175,7 @@ def parse_line(line: str, today: date) -> ApprovedRecord:
         ai_statement_url=row[config.FIELD_AI_URL] or None,
     )
     check_entry(entry, today)
-    gap = (entry.layoff_date - entry.statement_date).days // 7
+    gap = (entry.layoff_announced - entry.statement_date).days // 7
     record = ApprovedRecord(entry, row[config.FIELD_CANDIDATE_ID], gap)
     # Catches a wrong gap, a missing apostrophe and any other difference in format.
     for name, cell, expected in zip(COLUMNS, cells, to_cells(record), strict=True):

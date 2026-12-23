@@ -59,6 +59,26 @@ Monthly API calls, for a 31-day month:
 - **Not included:** extra runs by hand, and anything else that uses the workspace's API.
 - **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
 
+### The Airtable table
+
+`python3 scripts/setup_airtable.py` creates the `Entries` table once, with a temporary token that can change the table's structure. Then add the `Gap (weeks)` field by hand, as a formula:
+
+```text
+DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')
+```
+
+The pipeline's own token can't add or change fields, so any later change to them is made by hand.
+
+**A table made before `Layoff Announced` existed** needs these steps, in this order. Don't run the pipeline or the export until they are done and the matching code is pushed:
+
+1. Add a field named exactly `Layoff Announced`: type Date, format ISO (2026-12-31), no time.
+2. Fill it in for every `Approved` record, and for every `Pending` record you may approve. For a WARN notice it is the notice date, for an 8-K the filing date, and for other sources the announcement date.
+3. Make each published record match its row in `data/entries.csv`, or the export warns about it every day.
+4. Change the `Gap (weeks)` formula to the one above.
+5. Push the code, then run the export. It should give no errors or warnings.
+
+If the field is missing, Airtable refuses every new candidate and every export. If the formula still uses `Layoff Date`, the export refuses records whose two dates are a week or more apart.
+
 ## 2. Secrets: where they live, how to add and rotate them
 
 | Secret | Where it lives |
@@ -295,7 +315,9 @@ Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` s
 | WARN notices | Texas, Illinois, North Carolina, Washington and New York. California too, when its site doesn't block us |
 | Discovery search | Layoffs of 100 or more employees, or 5% or more of the workforce, in any state, announced in the last 3 days by the company or reported by major news |
 
-An entry also needs a human-first statement from the 12 months before the layoff. A layoff without one is not published.
+An entry also needs a human-first statement from the 12 months before the layoff was announced. A layoff without one is not published.
+
+A human-first statement is the company or a named executive saying that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI or automation. Claims about how training works, safety, quality, products or hiring don't count unless the quoted words also say that. **Code can't check this, so judge it for every candidate.**
 
 ### What can be missed
 
@@ -332,10 +354,11 @@ The collector reads free, public files from six states:
 | Texas | [TWC](https://www.twc.texas.gov/data-reports/warn-notice) | JSON from data.texas.gov | Can be a few days behind the TWC page |
 | Illinois | [Illinois workNet](https://www.illinoisworknet.com/LayoffRecovery/Pages/IllinoisWARNData.aspx) | XLSX export behind the page's search | The export address is undocumented and may change. Some rows list several notice dates without saying which layoff each notice covers. They are kept with `multiple_notice_dates` set to true, the earliest notice and layoff dates, and the total headcount, so check them by hand |
 | North Carolina | [Commerce](https://www.commerce.nc.gov/data-tools-reports/labor-market-data-tools/workforce-warn-reports) | CSV linked from the current year's report page | Last year's page is removed, so its notices can't be read once that happens |
-| Washington | [ESD](https://fortress.wa.gov/esd/file/WARN/Public/SearchWARN.aspx) | The web page itself | Only the newest notices, 15 in December 2026. If they are all from the last 7 days, the log has a `warn_gaps` warning. The date received stands in for the notice date |
+| Washington | [ESD](https://fortress.wa.gov/esd/file/WARN/Public/SearchWARN.aspx) | The web page itself | Only the newest notices, 15 in December 2026. If they are all from the last 7 days, the log has a `warn_gaps` warning. The date received stands in for the notice date. See below for its PDFs |
 | New York | [Department of Labor](https://dol.ny.gov/warn-dashboard) | CSV from the dashboard's Tableau workbook | The state doesn't publish the CSV's address, so it may change. See below |
 
 - **Coverage:** see [Coverage](#coverage) for what this finds and misses.
+- **Washington's PDFs:** when a notice links to one PDF on `wa.gov`, that PDF is the `Layoff URL`. The code checks its address but never opens it, so open it yourself. `Reviewer Notes` has the search page and the notice's location, type and date received, because the notice soon leaves the first page. If several notices are added up, `Layoff URL` is one of their PDFs, and the notes list the others. Without a PDF, `Layoff URL` is the search page. The search page doesn't say how long the state keeps the PDFs, so a link may stop working.
 - **New York's source check:** the file is on public.tableau.com, not the state's site. Before each read, the collector confirms that the state's dashboard page still embeds the `WorkerAdjustmentRetrainingNotificationWARN` workbook, and that Tableau's `robots.txt` allows the file. If not, New York is skipped with `warn_failed: NY provenance`. Those two addresses are the only ones the code may open on that host.
 - **Late notices:** states can publish a notice weeks after its date, so runs should look back several weeks.
 - **Files change:** states replace these files. Each record keeps the fetch date and the file's SHA-256, but the project doesn't keep a copy of the file.
@@ -380,6 +403,8 @@ The collector reads free, public files from six states:
 - **The workflow commits the file even when the export exits with code 1.** Otherwise one bad record would hold back every valid change.
 - **Rejected wins:** if an Approved and a Rejected record share a Candidate ID, the entry is not published, and any published row is removed.
 - **Editing the file by hand:** use a text editor, not a spreadsheet, which changes the format. Keep the header, UTF-8 without a BOM, LF line endings and quotes only where CSV needs them. `% of Workforce` is `12.3` for 12.3%, and `Gap (weeks)` is whole weeks, rounded down. The export checks every row and stops at the first one it would not have written the same way, which also holds back withdrawals.
+- **Three dates:** `Layoff Announced` is when the layoff became known: the notice, filing or announcement date. `Layoff Date` is when it takes effect. `Gap (weeks)` runs from `Statement Date` to `Layoff Announced`.
+- **Late notices:** `Layoff Announced` can be after `Layoff Date`. If the statement was not made before `Layoff Date` either, `Reviewer Notes` has a CHECK line.
 - **Leading apostrophes:** a cell that a spreadsheet could run as a formula, such as one starting with `=`, `+`, `-` or `@`, gets one `'` in front. Remove that one apostrophe to get the exact text.
 
 ### Discovery search
@@ -390,7 +415,7 @@ The collector reads free, public files from six states:
 - **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`.
 - **`Layoff Source` comes from the address:** a press-release wire, sec.gov, or a site named exactly after the company is `Company statement`. Everything else is `News`, including a company site with a shorter name than the company's. Correct it by hand if needed.
 - **Always check a `News` entry:** approve it only if the article credits the number to the company, a named executive or a filing. The note says so every time.
-- **Dates and numbers:** `Layoff Date` is the day of the announcement, and the number may be worldwide. Both are always flagged.
+- **Dates and numbers:** `Layoff Announced` and `Layoff Date` are both the day of the announcement, and the number may be worldwide. Both are always flagged.
 - **Limits:** 10 layoffs and 4 minutes of page checks per run. A page that blocks us is only counted. The layoff can be found again, perhaps on another page, until it is 3 days old.
 
 ### One layoff, several sources
@@ -399,7 +424,7 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 
 | When | What happens |
 | --- | --- |
-| Both are new in the same run | The 8-K or WARN notice is the main source. The announcement goes in its `Reviewer Notes` |
+| Both are new in the same run | The 8-K or WARN notice is the main source. The announcement goes in its `Reviewer Notes`, with a CHECK if it is older than `Layoff Announced` |
 | The earlier record is still `Pending` | The new source is added to its `Reviewer Notes`. Nothing else in the record changes, and no new record is made |
 | The earlier record was reviewed, or none was made | The new one goes on as its own candidate, flagged as a possible duplicate |
 | Two WARN notices, or two 8-Ks, in different months | They stay separate and are flagged, because they can be two layoffs |
@@ -427,6 +452,7 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 | `needs_review` | A person must check it: the source is a PDF, the company name is not on the page, or the page redirected to a different domain |
 
 - **What reaches Airtable:** `verified` and `needs_review` results can become `Pending` candidates, with any review reason in `Reviewer Notes`. `failed` and `unreachable` results are only logged.
+- **End of the quote:** one comma or semicolon at the end is removed before the check. Nothing else in the quote is changed.
 - **Meaning is not checked:** code can't tell who said the quote, or whether the text around it changes its meaning. A reviewer must read the page, even for a `verified` result.
 - **Pages built with JavaScript:** only the HTML that the server sends is read. A quote that a script adds later is marked `failed`. So is a page that shows a bot check instead of the article.
 - **Hidden text:** styles are not applied, so text that the page hides with CSS counts as being on the page.

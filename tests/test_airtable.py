@@ -32,7 +32,8 @@ ENTRY = Entry(
     speaker="Jo Example, CEO",
     statement_date=date(2026, 6, 1),
     statement_url="https://www.example.com/statement",
-    layoff_date=date(2026, 12, 1),
+    layoff_announced=date(2026, 12, 1),
+    layoff_date=date(2026, 12, 10),
     layoff_url="https://www.example.com/layoff",
     layoff_source="WARN notice",
     employees_cut=120,
@@ -225,7 +226,7 @@ def test_values_have_the_types_the_fields_expect() -> None:
     assert sent["% of Workforce"] == 0.123
     assert sent["Confidence"] == 0.88
     assert sent["Reviewer Notes"] == "Check this\nline"
-    assert sent["Layoff Date"] == "2026-12-01"
+    assert (sent["Layoff Announced"], sent["Layoff Date"]) == ("2026-12-01", "2026-12-10")
 
 
 # --- Creating ---
@@ -254,7 +255,8 @@ def test_create_sends_the_exact_request() -> None:
                     "Speaker": "Jo Example, CEO",
                     "Statement Date": "2026-06-01",
                     "Statement URL": "https://www.example.com/statement",
-                    "Layoff Date": "2026-12-01",
+                    "Layoff Announced": "2026-12-01",
+                    "Layoff Date": "2026-12-10",
                     "Employees Cut": 120,
                     "Layoff URL": "https://www.example.com/layoff",
                     "Layoff Source": "WARN notice",
@@ -307,7 +309,8 @@ def test_existing_ids_are_compared_exactly() -> None:
         ({"speaker": ""}, "speaker"),
         ({"statement_date": date(2026, 12, 1)}, "not before the layoff"),
         ({"statement_date": date(2025, 11, 30)}, "over 12 months"),
-        ({"statement_date": date(2026, 12, 23), "layoff_date": date(2027, 1, 5)}, "future"),
+        ({"statement_date": date(2026, 12, 23), "layoff_announced": date(2027, 1, 5)}, "future"),
+        ({"layoff_announced": date(2026, 12, 23)}, "Layoff Announced is in the future"),
         ({"statement_url": "http://www.example.com/"}, "not https"),
         ({"layoff_url": "https://x.com/post"}, "social media"),
         ({"layoff_source": "Rumor"}, "layoff source"),
@@ -560,7 +563,9 @@ def test_read_reviewed_follows_pages() -> None:
         ({"Statement Quote": " ".join(["word"] * 15)}, "over 14 words"),
         ({"Statement Date": "2026-13-01"}, "does not exist"),
         ({"Statement Date": "20260601"}, "not YYYY-MM-DD"),
-        ({"Layoff Date": "2026-05-01"}, "not before the layoff"),
+        ({"Layoff Announced": "2026-05-01"}, "not before the layoff"),
+        ({"Layoff Announced": None}, "Layoff Announced is missing"),
+        ({"Layoff Announced": "12/1/2026"}, "Layoff Announced is not YYYY-MM-DD"),
         ({"Layoff URL": None}, "Layoff URL"),
         ({"Statement URL": "http://example.com"}, "not https"),
         ({"Employees Cut": "120"}, "whole number"),
@@ -588,6 +593,17 @@ def test_edited_records_that_break_the_rules_are_reported(
 def test_gap_accepts_either_rounding() -> None:
     entry = replace(ENTRY, statement_date=date(2026, 11, 18))  # 13 days
     assert airtable._check_gap(entry, 1) == airtable._check_gap(entry, 2) == 1
+
+
+def test_a_notice_filed_after_the_layoff_is_accepted() -> None:
+    entry = replace(ENTRY, layoff_date=date(2026, 11, 20))
+    fields = airtable.to_fields(Candidate(entry), TODAY)
+    assert (fields["Layoff Announced"], fields["Layoff Date"]) == ("2026-12-01", "2026-11-20")
+
+
+def test_the_setup_script_measures_the_gap_from_the_announcement() -> None:
+    source = Path(airtable.REPO / "scripts/setup_airtable.py").read_text()
+    assert "DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')" in source
 
 
 def test_only_approved_records_are_exported_even_if_the_filter_fails() -> None:

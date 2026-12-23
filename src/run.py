@@ -55,6 +55,7 @@ class Lead:
     """One company's layoff in one month, from an official source or an announcement."""
 
     company: str
+    layoff_announced: date
     layoff_date: date
     layoff_url: str
     layoff_source: str
@@ -76,7 +77,9 @@ class Lead:
 
     @property
     def event(self) -> match.LayoffEvent:
-        return match.LayoffEvent(self.company, self.layoff_date, self.is_filing_date)
+        return match.LayoffEvent(
+            self.company, self.layoff_announced, self.layoff_date, self.is_filing_date
+        )
 
     @property
     def is_from_discovery(self) -> bool:
@@ -168,8 +171,12 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
     if len(chosen) > 1:
         notes.append(
             f"CHECK: Employees Cut adds up {len(chosen)} notices from this state, and Layoff "
-            "Date is the earliest. Make sure none of them replaces another."
+            "Announced and Layoff Date are the earliest. Make sure none of them replaces another."
         )
+    # Prefer the notice itself to a page that lists many. The page is in the first note.
+    pdf_url = next((notice.pdf_url for notice in chosen if notice.pdf_url), "")
+    if pdf_url and len(chosen) > 1:
+        notes.append("CHECK: Layoff URL is one of these notices, so it doesn't show the total.")
     notes += [_describe_notice(notice) for notice in chosen[:MAX_NOTICES_LISTED]]
     if (left := len(chosen) - MAX_NOTICES_LISTED) > 0:
         notes.append(f"- and {left} more notices")
@@ -180,8 +187,9 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
         )
     return Lead(
         company=first.company,
+        layoff_announced=min(notice.notice_date for notice in chosen),
         layoff_date=first.layoff_date,
-        layoff_url=first.source_url,
+        layoff_url=pdf_url or first.source_url,
         layoff_source="WARN notice",
         employees=_total(chosen),
         notes=notes,
@@ -193,10 +201,16 @@ def _total(notices: Iterable[Notice]) -> int:
 
 
 def _describe_notice(notice: Notice) -> str:
+    # Washington gives only the day it received a notice.
+    dated = "received" if notice.state == "WA" else "dated"
     text = (
-        f"- Notice dated {notice.notice_date}: {notice.employees} employees, "
+        f"- Notice {dated} {notice.notice_date}: {notice.employees} employees, "
         f"layoff date {notice.layoff_date}"
     )
+    if notice.details:
+        text += f"; {notice.details}"
+    if notice.pdf_url:
+        text += f"; PDF: {notice.pdf_url}"
     if notice.multiple_notice_dates:
         text += ". CHECK: the state lists several notice dates for this layoff"
     return text
@@ -221,6 +235,7 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
         leads.append(
             Lead(
                 company=filing.company,
+                layoff_announced=filing.filing_date,
                 layoff_date=filing.filing_date,
                 layoff_url=filing.url,
                 layoff_source="SEC 8-K",
@@ -242,7 +257,19 @@ def second_source(lead: Lead) -> str:
     size = f"{lead.employees} employees" if lead.employees else "no headcount"
     if lead.workforce_fraction:
         size += f", {lead.workforce_fraction:.1%} of the workforce"
-    return f"{also_reported(lead.layoff_source)} {lead.layoff_date}, {size}: {lead.layoff_url}"
+    dates = f"{lead.layoff_announced}"
+    if lead.layoff_date != lead.layoff_announced:
+        dates += f", layoff date {lead.layoff_date}"
+    return f"{also_reported(lead.layoff_source)} {dates}, {size}: {lead.layoff_url}"
+
+
+def add_second_source(main: Lead, other: Lead) -> None:
+    """Note another source for a lead, which keeps its own dates and headcount."""
+    note = second_source(other)
+    if other.layoff_announced < main.layoff_announced:
+        note += " CHECK: this is earlier than Layoff Announced. The statement must be older still."
+    main.notes.append(note)
+    main.other_in_scope |= other.is_in_scope
 
 
 def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
@@ -255,8 +282,7 @@ def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
             report.counts["unusable_company_names"] += 1
             continue
         if first is not lead:
-            first.other_in_scope |= lead.is_in_scope
-            first.notes.append(second_source(lead))
+            add_second_source(first, lead)
     return merged
 
 
@@ -291,8 +317,7 @@ def fold_discoveries(
             continue
         main = official[match_id]
         main.is_announced = True
-        main.other_in_scope |= lead.is_in_scope
-        main.notes.append(second_source(lead))
+        add_second_source(main, lead)
         main.other_ids.append(lead.candidate_id)
     return [*official.values(), *separate]
 
@@ -387,6 +412,7 @@ def discover_leads(matcher: match.Matcher, today: date, report: Report) -> list[
     leads = [
         Lead(
             company=item.company,
+            layoff_announced=item.announced_on,
             layoff_date=item.announced_on,
             layoff_url=item.url,
             layoff_source=item.source,
@@ -512,13 +538,18 @@ def to_candidate(
         page = f"CHECK: statement page needs review: {checked.reason}."
     else:
         page = f"Statement page verified {checked.checked_at:%Y-%m-%d}: quote and company found."
-    notes = "\n".join([page, *lead.notes])
+    lines = [page, *lead.notes]
+    if statement.statement_date >= lead.layoff_date:
+        # Possible when a notice was filed late.
+        lines.insert(1, "CHECK: the statement was made on or after Layoff Date.")
+    notes = "\n".join(lines)
     entry = Entry(
         company=lead.company,
         quote=statement.quote,
         speaker=statement.speaker,
         statement_date=statement.statement_date,
         statement_url=statement.url,
+        layoff_announced=lead.layoff_announced,
         layoff_date=lead.layoff_date,
         layoff_url=lead.layoff_url,
         layoff_source=lead.layoff_source,

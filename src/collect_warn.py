@@ -25,10 +25,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 from src import config, xlsx
 from src.collect_edgar import clean_line, failure_kind
+from src.common import parse_url
 
 CA_DOMAIN = "edd.ca.gov"
 CA_PAGE = "https://edd.ca.gov/en/jobs_and_training/Layoff_Services_WARN/"
@@ -77,8 +78,12 @@ NY_EMBED = re.compile(rf"(?:^|[/=\"'\s]){NY_WORKBOOK}/")
 NY_COUNT = "number of affected workers"
 ROBOTS_NAME = config.PROJECT_NAME.lower()
 
-# For the reviewer, when a file is not on the state's own site.
+# For the reviewer, about where a state's notices come from.
 SOURCE_NOTES = {
+    "WA": (
+        "CHECK: Washington's search page shows only the newest notices, so this one may no longer "
+        "be there. Layoff Announced is the date the state received the notice."
+    ),
     "NY": (
         "New York's file comes from the workbook in the NY DOL's WARN dashboard, which is hosted "
         f"on {TABLEAU_HOST}. This run confirmed that the dashboard still embeds it."
@@ -86,6 +91,8 @@ SOURCE_NOTES = {
 }
 
 MAX_NAME_LENGTH = 200
+MAX_DETAIL_LENGTH = 100
+MAX_PDF_URL_LENGTH = 300
 MAX_EMPLOYEES = 1_000_000
 # The Illinois file goes back to 1987. A smaller number read as a date is not a date.
 EARLIEST_YEAR = 1980
@@ -145,6 +152,10 @@ class Notice:
     source_url: str
     fetched_on: date
     file_sha256: str
+    # The notice itself, if the state links to it. Never downloaded.
+    pdf_url: str = ""
+    # Other facts for the reviewer, such as the location.
+    details: str = ""
 
 
 @dataclass(frozen=True)
@@ -188,6 +199,8 @@ class RawNotice:
     # Every cell of the row, so that an exact copy can be told from another site.
     cells: str
     problem: str = ""
+    pdf_url: str = ""
+    details: str = ""
 
 
 @dataclass(frozen=True)
@@ -504,17 +517,24 @@ def find_csv_link(page: str, page_url: str) -> str:
 
 
 class _TableReader(HTMLParser):
-    """Collects the text of every table, one list of cells per row. Handles nested tables."""
+    """Collects the text of every table, one list of cells per row. Handles nested tables.
+
+    links has the link addresses of each table, by row number. The first row is 1.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.tables: list[list[list[str]]] = []
+        self.links: list[dict[int, list[str]]] = []
         self._open: list[list[list[str]]] = []
+        self._open_links: list[dict[int, list[str]]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
             self._open.append([])
             self.tables.append(self._open[-1])
+            self._open_links.append({})
+            self.links.append(self._open_links[-1])
         elif not self._open:
             return
         elif tag == "tr":
@@ -523,33 +543,73 @@ class _TableReader(HTMLParser):
             self._open[-1][-1].append("")
         elif tag == "br":
             self.handle_data(" ")
+        elif tag == "a" and self._open[-1]:
+            row_links = self._open_links[-1].setdefault(len(self._open[-1]), [])
+            row_links.extend(value for name, value in attrs if name == "href" and value)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "table" and self._open:
             self._open.pop()
+            self._open_links.pop()
 
     def handle_data(self, data: str) -> None:
         if self._open and self._open[-1] and self._open[-1][-1]:
             self._open[-1][-1][-1] += data
 
 
-def read_html_table(page: str, columns: tuple[str, ...]) -> list[Record]:
-    """Return the rows of the page's one table that has these columns."""
+def read_html_table(
+    page: str, columns: tuple[str, ...]
+) -> tuple[list[Record], dict[int, list[str]]]:
+    """Return the rows of the page's one table that has these columns, and each row's links."""
     reader = _TableReader()
     reader.feed(page)
     reader.close()
-    found: list[list[Record]] = []
-    for table in reader.tables:
+    found: list[tuple[list[Record], dict[int, list[str]]]] = []
+    for table, links in zip(reader.tables, reader.links, strict=True):
         rows: list[tuple[int, dict[str, Cell]]] = [
             (number, {str(key): clean_line(cell) for key, cell in enumerate(cells)})
             for number, cells in enumerate(table, 1)
         ]
         titles = [{str(cell).lower() for cell in cells.values()} for _, cells in rows]
         if any(set(columns) <= found_titles for found_titles in titles[:HEADER_SEARCH_ROWS]):
-            found.append(find_table(rows, columns))
+            found.append((find_table(rows, columns), links))
     if len(found) != 1:
         raise WarnError(f"expected one table of notices on the page, found {len(found)}")
     return found[0]
+
+
+def find_pdf_link(links: Iterable[str], page_url: str, domain: str) -> str:
+    """Return a row's one link to a PDF on the state's domain, or nothing.
+
+    The PDF's name can be in the path or, as in download.aspx?file=1.pdf, in the query.
+    """
+    found: set[str] = set()
+    for link in links:
+        try:
+            url = urljoin(page_url, link.strip())
+            parts = urlsplit(url)
+            names = [unquote(parts.path), *(value for _, value in parse_qsl(parts.query))]
+            if any(name.lower().endswith(".pdf") for name in names):
+                check_url(url, domain)
+                found.add(parse_url(url)[0])
+        except (ValueError, WarnError):
+            continue
+    # Several would leave it unclear which one is the notice.
+    url = found.pop() if len(found) == 1 else ""
+    return url if len(url) <= MAX_PDF_URL_LENGTH else ""
+
+
+def _washington_details(row: dict[str, Cell]) -> str:
+    """Return the notice's location and type. A person may need them to find it later."""
+    parts: list[str] = []
+    for label, columns in (
+        ("location", ("location",)),
+        ("type", ("closure layoff", "type of layoff")),
+    ):
+        values = [clean_line(str(row.get(name) or ""))[:MAX_DETAIL_LENGTH] for name in columns]
+        if text := ", ".join(value for value in values if value):
+            parts.append(f"{label}: {text}")
+    return "; ".join(parts)
 
 
 def load_washington(
@@ -561,7 +621,7 @@ def load_washington(
     """
     data = client.get(WA_PAGE, WA_DOMAIN)
     columns = ("company", "layoff start date", "# of workers", "received date")
-    table = read_html_table(data.decode("utf-8", "replace"), columns)
+    table, links = read_html_table(data.decode("utf-8", "replace"), columns)
     # The links to other pages are in a row of their own, with one wide cell.
     table = [(number, row) for number, row in table if row["received date"] is not None]
     notices = [
@@ -572,6 +632,8 @@ def load_washington(
             row["layoff start date"],
             row["# of workers"],
             repr(row),
+            pdf_url=find_pdf_link(links.get(number, []), WA_PAGE, WA_DOMAIN),
+            details=_washington_details(row),
         )
         for number, row in table
     ]
@@ -810,6 +872,8 @@ def validate(
         source_url=file.page_url,
         fetched_on=today,
         file_sha256=file.sha256,
+        pdf_url=raw.pdf_url,
+        details=raw.details,
     )
 
 

@@ -4,13 +4,13 @@ Project context for Claude Code. Read this before every task in this repo.
 
 ## What this project is
 
-An open source tracker that pairs a company's public "human-first" statement with a layoff that followed it, with both sides sourced and dated. It is maintained by Coldwire Labs. The public table shows: company, the statement, who said it, when, the layoff date, headcount, % of workforce, the gap in weeks, and whether the company itself tied the cuts to AI.
+An open source tracker that pairs a company's public "human-first" statement with a layoff that followed it, with both sides sourced and dated. It is maintained by Coldwire Labs. The public table shows: company, the statement, who said it, when, the date the layoff was announced, the date it takes effect, headcount, % of workforce, the gap in weeks, and whether the company itself tied the cuts to AI.
 
 The tracker does not argue. It puts the statement next to the action and links both sources. Accuracy is the entire product. One wrong entry that names a real company does more damage than ten missed entries.
 
 Project name: Botsourced. GitHub: `coldwire-labs/botsourced`. Public site: `https://coldwire-labs.github.io/botsourced` (GitHub Pages). Tagline: "What companies said about people, next to what they did." Keep the name in `config.py` and nowhere else in code.
 
-Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement made within 12 months before the layoff.
+Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement made within 12 months before the layoff was announced.
 
 ## How to work in this repo
 
@@ -24,7 +24,7 @@ Twice-daily GitHub Actions job:
 
 1. Collect new layoff events from official sources: SEC EDGAR 8-K Item 2.05 and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Then `discover.py` makes one Claude web search request for layoffs of 100+ employees or 5%+ of staff announced in the last 3 days. Code fetches each page and keeps the lead only if the company name and the number are on it, in a sentence about job cuts.
 2. Dedup on company + layoff month against `data/seen.csv`. The file is public, so it holds only `Candidate ID` and `First Seen`, never a name or outcome. An announcement within 3 months of an unseen 8-K or WARN notice is folded into it, and the official source stays the main one. If an earlier record of the same layoff is still `Pending`, the new source is added to its `Reviewer Notes` and no new record is made. Otherwise the lead goes on as a new layoff, flagged as a possible duplicate.
-3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff.
+3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff was announced. The search window comes from `Layoff Announced`, not `Layoff Date`.
 4. `verify.py` fetches the statement page and checks the quote appears verbatim. For an 8-K or WARN notice, the layoff side counts as verified by provenance, because our collectors fetched it from the official source; `Reviewer Notes` says which file or filing. For a discovery lead, the page check in `discover.py` applies, and its date and number are always flagged. An 8-K's layoff date (its filing date) and its headcount (read by `headcount.py`) are always flagged for the reviewer. An 8-K without one clear headcount or percentage is skipped.
 5. The statement check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only for `verified` or `needs_review`. For `needs_review`, the reason goes in `Reviewer Notes`. For `failed` or `unreachable`, nothing goes to Airtable; only the reason is logged, without the company.
 6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`. Run logs, workflow output and artifacts are public: totals and fixed reasons only, never a name, quote, URL or Candidate ID of an unpublished candidate.
@@ -66,6 +66,7 @@ Twice-daily GitHub Actions job:
 - California, Texas, Illinois, North Carolina, Washington and New York only. Adding a state needs maintainer approval.
 - https only, no redirects off the state's domain, 25 MB per file, timeouts on every request. Never change the User-Agent or disguise the client; if a state blocks us, drop the state. California is the exception: we keep asking, and its HTTP 403 is the warning `warn_blocked: CA`. Any other CA failure is an error.
 - New York's file is on `public.tableau.com`, not the state's domain. Only two exact addresses are allowed there: the `WorkerAdjustmentRetrainingNotificationWARN` CSV and `robots.txt`. Before every read, confirm that https://dol.ny.gov/warn-dashboard still embeds that workbook and that `robots.txt` allows the path. If either check fails, skip NY and log the error `warn_failed: NY provenance`.
+- If a Washington notice links to one PDF on `wa.gov`, that PDF is the `Layoff URL`, checked with the same URL rules and never downloaded. The search page goes in `Reviewer Notes`, because it shows only the newest notices. Without a PDF, the search page is the `Layoff URL`.
 - XLSX is parsed with `zipfile` and `xml.etree`, with limits on unzipped size and rows. Never evaluate formulas or macros.
 - Each record stores the state's official WARN page, the fetch date and the SHA-256 of the exact file read.
 - If one state fails, keep the others' results and exit non-zero.
@@ -93,7 +94,11 @@ Twice-daily GitHub Actions job:
 ## Airtable schema (field names are exact)
 
 Table `Entries`:
-`Company`, `Statement Quote`, `Speaker`, `Statement Date`, `Statement URL`, `Layoff Date`, `Employees Cut`, `% of Workforce`, `Gap (weeks)` (formula, read only), `Layoff URL`, `Layoff Source` (SEC 8-K, WARN notice, Company statement, News), `Confirmed AI-Related` (checkbox), `AI Statement URL`, `Status` (Pending, Approved, Rejected), `Candidate ID`, `Confidence`, `Reviewer Notes`.
+`Company`, `Statement Quote`, `Speaker`, `Statement Date`, `Statement URL`, `Layoff Announced`, `Layoff Date`, `Employees Cut`, `% of Workforce`, `Gap (weeks)` (formula, read only), `Layoff URL`, `Layoff Source` (SEC 8-K, WARN notice, Company statement, News), `Confirmed AI-Related` (checkbox), `AI Statement URL`, `Status` (Pending, Approved, Rejected), `Candidate ID`, `Confidence`, `Reviewer Notes`.
+
+- `Layoff Announced`: the WARN notice date (for Washington, the date received; for several notices, the earliest), the 8-K filing date, or the announcement date of a discovery lead.
+- `Layoff Date`: the date the layoff takes effect. An 8-K or a discovery lead doesn't give one, so it repeats `Layoff Announced` and is flagged. The Candidate ID uses its month.
+- `Gap (weeks)`: from `Statement Date` to `Layoff Announced`.
 
 The code never writes `Approved`. Only a human does. In an existing record, the only field the code ever changes is `Reviewer Notes`, and only while the record is `Pending`.
 
@@ -101,8 +106,9 @@ The code never writes `Approved`. Only a human does. In an existing record, the 
 
 - Primary sources only: the company's own site, filing or press release, a named exec on record, a WARN notice, an SEC filing. Never social media commentary.
 - One exception, for the layoff side only: `Layoff Source` can be `News`. Every such candidate carries the note "CHECK: confirm the article credits the number to the company, a named executive or a filing." A reviewer approves it only if that is true. When there is also a company or press-wire page that passes the check, that page is the `Layoff URL`.
-- Quote under 15 words, verbatim, and found on the fetched page.
-- Statement date must be before the layoff date, and no more than 12 months before.
+- The statement must be the company or a named executive saying that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI or automation. Training as a process, safety, quality, product and hiring claims don't count unless the quoted words also say that. Code can't check this, so the prompt in `match.py` and the reviewer must.
+- Quote under 15 words, verbatim, and found on the fetched page. The only change allowed is removing one comma or semicolon from its end.
+- Statement date must be before `Layoff Announced`, and no more than 12 months before. If it is not before `Layoff Date` too, as can happen with a late notice, it is flagged for the reviewer.
 - `Confirmed AI-Related` is set only when the company or an exec ties the cuts to AI on record, with `AI Statement URL` filled. Never from analyst or press inference.
 - Compute the gap in code and compare it with Airtable's formula result when reading back.
 
