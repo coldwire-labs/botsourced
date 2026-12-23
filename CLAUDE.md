@@ -70,7 +70,7 @@ Twice-daily GitHub Actions job:
 
 **Claude API**
 - Model IDs live in `config.py`. Default: `claude-haiku-5-5` for search and extraction. A second, independent check with the current Sonnet model (`claude-sonnet-5-6` as of December 2026) is planned but off at launch.
-- Web search costs $10 per 1,000 searches. Hard cap: 3 searches per company, 5 companies per run.
+- Web search costs $10 per 1,000 searches. Hard caps: 3 searches per company, 4 companies per run, $0.16 per run.
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
 
 **Airtable**

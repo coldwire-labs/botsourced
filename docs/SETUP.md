@@ -2,9 +2,43 @@
 
 ## 1. Accounts and costs
 
+### Claude API
+
+The pipeline pays for each search it makes with `claude-haiku-5-5`. [Prices](https://platform.claude.com/docs/en/about-claude/pricing) as of December 2026:
+
+| Item | Price |
+| --- | --- |
+| Web search | $0.01 each |
+| Input tokens | $0.10 per million ($0.50 for prompts over 100,000 tokens) |
+| Output tokens | $0.50 per million ($2.50 for prompts over 100,000 tokens) |
+
+These caps are in `src/config.py`. Raising one needs maintainer approval and an update to this section.
+
+| Cap | Value | Setting |
+| --- | --- | --- |
+| Searches per company | 3 | `MATCH_MAX_SEARCHES_PER_COMPANY` |
+| Companies per run | 4 | `MATCH_MAX_COMPANIES_PER_RUN` |
+| Spend per run | $0.16 | `MATCH_MAX_DOLLARS_PER_RUN` |
+| Set aside before each company | $0.08 | `MATCH_RESERVE_DOLLARS` |
+
+A run stops before a company if the amount already spent plus the $0.08 set aside would pass $0.16. At the expected cost of about $0.04 each, that is after 3 companies; a 4th is searched only if the first three cost $0.08 or less in total. A request that times out counts as the full $0.08, because it may still have been billed.
+
+What a 31-day month costs, at 2 runs a day (62 runs):
+
+| Case | Per run | Per month |
+| --- | --- | --- |
+| Expected, if every run searches 3 companies (about $0.04 each) | $0.12 | about $7 |
+| **Worst case, if every run reaches its ceiling** | **$0.16** | **$9.92** |
+
+- **The expected cost is an estimate.** It assumes about 10,000 tokens of results per search. Check it against the first real runs.
+- **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
+- **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
+
 ## 2. Secrets: where they live, how to add and rotate them
 
 ## 3. Cost and secrets rules
+
+- **The Claude API has no stored key.** GitHub Actions signs in with Workload Identity Federation, and local runs use the `ant` CLI sign-in. `src/match.py` refuses to run if `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, even to an empty value, because either one replaces federation.
 
 ## 4. Repo security settings
 
