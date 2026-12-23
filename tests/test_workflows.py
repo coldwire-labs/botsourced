@@ -1,0 +1,138 @@
+"""Checks on the workflow files, and a run of the commit job's own script on local repos."""
+
+import os
+import re
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+
+WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
+CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml")
+
+
+def test_the_expected_workflows_exist() -> None:
+    assert set(WORKFLOWS) == {*CALLERS, "commit.yml"}
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_security_rules(name: str) -> None:
+    text = WORKFLOWS[name]
+    assert "pull_request" not in text
+    assert "ANTHROPIC_API_KEY" not in text
+    assert "schedule:" not in text
+    assert "\npermissions:\n  contents: read\n" in text
+    for action in re.findall(r"uses: (.+)", text):
+        pinned = re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+", action)
+        assert pinned or action == "./.github/workflows/commit.yml"
+    for install in re.findall(r"pip install.*", text):
+        assert install == "pip install --require-hashes -r requirements.txt"
+    # GitHub fills these in before the shell sees them, so a script must use env instead.
+    for script in re.findall(r"run: \|\n((?: {10}.*\n)+)|run: (.*)", text):
+        assert "${{" not in "".join(script)
+
+
+def test_only_the_commit_job_keeps_git_credentials() -> None:
+    for name in CALLERS:
+        text = WORKFLOWS[name]
+        assert text.count("actions/checkout@") == text.count("persist-credentials: false") == 1
+    commit = WORKFLOWS["commit.yml"]
+    assert commit.count("actions/checkout@") == commit.count("persist-credentials: true") == 1
+    assert "secrets." not in commit
+
+
+def test_permissions() -> None:
+    for name, text in WORKFLOWS.items():
+        assert text.count("id-token: write") == (name == "pipeline.yml")
+        assert text.count("contents: write") == 1
+    for name in CALLERS:
+        run_job, commit_job = WORKFLOWS[name].split("\n  commit:\n")
+        assert "contents: write" not in run_job
+        assert "contents: write" in commit_job
+        assert "group: botsourced-data\n  queue: max" in WORKFLOWS[name]
+
+
+# --- The commit script ---
+
+
+def git(folder: Path, *arguments: str) -> str:
+    command = ["git", *arguments]
+    return subprocess.run(command, cwd=folder, check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Return a bare origin, the commit job's clone, and a maintainer's clone."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    origin, job, person = tmp_path / "origin.git", tmp_path / "job", tmp_path / "person"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", str(origin), str(person))
+    git(person, "config", "user.name", "Person")
+    git(person, "config", "user.email", "person@example.com")
+    git(person, "checkout", "-B", "main")
+    for path in ("data/seen.csv", "data/entries.csv", "logs/runs/.gitkeep"):
+        (person / path).parent.mkdir(parents=True, exist_ok=True)
+        (person / path).write_text("header\n")
+    push(person)
+    git(tmp_path, "clone", str(origin), str(job))
+    git(job, "checkout", "--detach")
+    return origin, job, person
+
+
+def push(person: Path) -> None:
+    git(person, "add", ".")
+    git(person, "commit", "-m", "Change")
+    git(person, "push", "origin", "main")
+
+
+def run_commit_script(job: Path) -> subprocess.CompletedProcess[str]:
+    script = WORKFLOWS["commit.yml"].split("- name: Commit and push\n        run: |\n")[1]
+    script = textwrap.dedent(script.split("        env:\n")[0])
+    environment = os.environ | {"JOB": "pipeline"}
+    return subprocess.run(
+        ["bash", "-e", "-c", script], cwd=job, env=environment, capture_output=True, text=True
+    )
+
+
+def test_commit_script_lands_on_top_of_a_newer_main(repos: tuple[Path, Path, Path]) -> None:
+    origin, job, person = repos
+    (person / "README.md").write_text("new\n")
+    push(person)
+    (job / "data/seen.csv").write_text("header\nrow\n")
+    (job / "stray.txt").write_text("not committed\n")
+    assert run_commit_script(job).returncode == 0
+    assert git(origin, "show", "main:data/seen.csv") == "header\nrow\n"
+    assert git(origin, "show", "main:README.md") == "new\n"
+    assert "stray.txt" not in git(origin, "ls-tree", "-r", "--name-only", "main")
+    assert git(origin, "log", "-1", "--format=%an", "main").strip() == "github-actions[bot]"
+
+
+def test_commit_script_fails_on_a_conflict_and_pushes_nothing(
+    repos: tuple[Path, Path, Path],
+) -> None:
+    origin, job, person = repos
+    (person / "data/seen.csv").write_text("header\ntheirs\n")
+    push(person)
+    before = git(origin, "rev-parse", "main")
+    (job / "data/seen.csv").write_text("header\nours\n")
+    result = run_commit_script(job)
+    assert result.returncode == 1
+    assert "::error::main has a conflicting change" in result.stdout
+    assert git(origin, "rev-parse", "main") == before
+
+
+@pytest.mark.parametrize(("refusals", "code"), [(1, 0), (2, 1)])
+def test_commit_script_retries_a_refused_push_once(
+    refusals: int, code: int, repos: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    origin, job, _ = repos
+    counter = tmp_path / "pushes"
+    hook = origin / "hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f'#!/bin/sh\necho x >> "{counter}"\n[ $(wc -l < "{counter}") -gt {refusals} ]\n')
+    hook.chmod(0o755)
+    (job / "data/seen.csv").write_text("header\nrow\n")
+    assert run_commit_script(job).returncode == code
+    assert len(counter.read_text().splitlines()) == 2

@@ -1,0 +1,75 @@
+# Deletes old reviewed records from Airtable to make room.
+# There is no schedule yet: docs/SETUP.md has the block to add after testing.
+name: Cleanup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Shared by every workflow that commits, so two never overlap. Waiting runs are kept.
+concurrency:
+  group: botsourced-data
+  queue: max
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # The latest, because an earlier run may have committed while this one waited.
+          persist-credentials: false
+
+      - name: Note the commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      - name: Run the cleanup
+        run: python -m src.run cleanup
+        env:
+          AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
+          AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
+
+      # These two run even if the cleanup exited with 1, so its results are kept.
+      - name: Gather the files to commit
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir "$RUNNER_TEMP/to-commit"
+          git ls-files -z --others --modified -- logs/runs \
+            | xargs -0 -r cp --parents -t "$RUNNER_TEMP/to-commit"
+
+      # Artifacts of a public repo are public. These files are about to be committed anyway.
+      - name: Hand the files to the commit job
+        id: upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: to-commit
+          path: ${{ runner.temp }}/to-commit
+          if-no-files-found: error
+          retention-days: 7
+
+  commit:
+    needs: cleanup
+    # Runs even if the cleanup exited with 1. The workflow still counts as failed.
+    if: ${{ !cancelled() && needs.cleanup.outputs.artifact-id != '' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/commit.yml
+    with:
+      job: cleanup
+      commit: ${{ needs.cleanup.outputs.commit }}

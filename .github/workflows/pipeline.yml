@@ -1,0 +1,91 @@
+# Finds new candidates and sends them to Airtable for review.
+# There is no schedule yet: docs/SETUP.md has the block to add after testing.
+name: Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: No Airtable calls and no commits. It still spends Claude credit.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Shared by every workflow that commits, so two never overlap. Waiting runs are kept.
+concurrency:
+  group: botsourced-data
+  queue: max
+
+jobs:
+  pipeline:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # Claude sign-in with Workload Identity Federation.
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # The latest, because an earlier run may have committed while this one waited.
+          persist-credentials: false
+
+      - name: Note the commit
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      # src/run.py fetches GitHub's identity token itself, just before the first Claude call,
+      # because the token expires after about 5 minutes and collecting can take longer.
+      - name: Run the pipeline
+        run: python -m src.run pipeline ${DRY_RUN:+--dry-run}
+        env:
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          AIRTABLE_TOKEN: ${{ !inputs.dry_run && secrets.AIRTABLE_TOKEN || '' }}
+          AIRTABLE_BASE_ID: ${{ !inputs.dry_run && secrets.AIRTABLE_BASE_ID || '' }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/github-identity-token
+
+      # These two run even if the pipeline exited with 1, so its results are kept.
+      - name: Gather the files to commit
+        if: ${{ !cancelled() && !inputs.dry_run }}
+        run: |
+          mkdir "$RUNNER_TEMP/to-commit"
+          git ls-files -z --others --modified -- data/seen.csv logs/runs \
+            | xargs -0 -r cp --parents -t "$RUNNER_TEMP/to-commit"
+
+      # Artifacts of a public repo are public. These files are about to be committed anyway.
+      - name: Hand the files to the commit job
+        id: upload
+        if: ${{ !cancelled() && !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: to-commit
+          path: ${{ runner.temp }}/to-commit
+          if-no-files-found: error
+          retention-days: 7
+
+  commit:
+    needs: pipeline
+    # Runs even if the pipeline exited with 1. The workflow still counts as failed.
+    if: ${{ !cancelled() && needs.pipeline.outputs.artifact-id != '' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/commit.yml
+    with:
+      job: pipeline
+      commit: ${{ needs.pipeline.outputs.commit }}
