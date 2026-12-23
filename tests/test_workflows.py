@@ -21,6 +21,8 @@ def test_security_rules(name: str) -> None:
     text = WORKFLOWS[name]
     assert "pull_request" not in text
     assert "ANTHROPIC_API_KEY" not in text
+    # GitHub hides secrets in logs, but not variables, and this repo's logs are public.
+    assert not re.search(r"\bvars\b", text)
     assert "schedule:" not in text
     assert "\npermissions:\n  contents: read\n" in text
     for action in re.findall(r"uses: (.+)", text):
@@ -51,6 +53,16 @@ def test_permissions() -> None:
         assert "contents: write" not in run_job
         assert "contents: write" in commit_job
         assert "group: botsourced-data\n  queue: max" in WORKFLOWS[name]
+
+
+def test_secrets_are_passed_only_to_the_step_that_runs_the_job() -> None:
+    for name in CALLERS:
+        job = name.removesuffix(".yml")
+        steps = WORKFLOWS[name].split("\n      - ")
+        using = [step for step in steps if "secrets." in step]
+        assert len(using) == 1
+        assert f"run: python -m src.run {job}" in using[0]
+        assert ("secrets.ANTHROPIC_" in using[0]) == (name == "pipeline.yml")
 
 
 # --- The commit script ---
@@ -131,7 +143,8 @@ def test_commit_script_retries_a_refused_push_once(
     counter = tmp_path / "pushes"
     hook = origin / "hooks/pre-receive"
     hook.parent.mkdir(exist_ok=True)
-    hook.write_text(f'#!/bin/sh\necho x >> "{counter}"\n[ $(wc -l < "{counter}") -gt {refusals} ]\n')
+    count = f'$(wc -l < "{counter}")'
+    hook.write_text(f'#!/bin/sh\necho x >> "{counter}"\n[ {count} -gt {refusals} ]\n')
     hook.chmod(0o755)
     (job / "data/seen.csv").write_text("header\nrow\n")
     assert run_commit_script(job).returncode == code

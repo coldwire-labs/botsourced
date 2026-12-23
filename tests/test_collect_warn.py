@@ -496,3 +496,21 @@ def test_exit_code_and_output(
 def test_bad_arguments(arguments: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     assert warn.main(arguments) == 2
     assert "usage" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("page", "kind"),
+    [
+        ([403], "HTTP 403"),
+        ([503] * 3, "HTTP 503"),
+        ([TimeoutError("slow")] * 3, "timeout"),
+        ([urllib.error.URLError(TimeoutError("slow"))] * 3, "timeout"),
+        ([urllib.error.URLError(ConnectionResetError("reset"))] * 3, "ConnectionResetError"),
+        ([b"<html>https://example.com/ blocked</html>"], "JSONDecodeError"),
+        ([b"[]"], "WarnError"),
+    ],
+)
+def test_failure_kind_is_a_fixed_code(page: list[Any], kind: str) -> None:
+    fake = states(tx=page)
+    (failed,) = warn.collect(START, END, fake.client, today=END).failures
+    assert (failed.state, failed.kind) == ("TX", kind)

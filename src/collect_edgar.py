@@ -188,6 +188,24 @@ def _decode(body: bytes) -> str:
         return body.decode("cp1252", errors="replace")
 
 
+def failure_kind(error: BaseException) -> str:
+    """Return a short code for the public log: "HTTP 403", "timeout" or an error type's name.
+
+    It looks for the first cause, and never uses a message, which can hold a URL or page text.
+    """
+    while True:
+        if isinstance(error, urllib.error.HTTPError):
+            return f"HTTP {error.code}"
+        if isinstance(error, TimeoutError):
+            return "timeout"
+        cause = error.__cause__
+        if isinstance(error, urllib.error.URLError) and isinstance(error.reason, BaseException):
+            cause = error.reason
+        if cause is None:
+            return type(error).__name__
+        error = cause
+
+
 def collect(start: date, end: date, client: EdgarClient | None = None) -> CollectResult:
     """Return the 8-K Item 2.05 filings filed from start to end, inclusive.
 
