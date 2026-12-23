@@ -22,12 +22,12 @@ Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement ma
 
 Twice-daily GitHub Actions job:
 
-1. Collect new layoff events: SEC EDGAR 8-K Item 2.05, WARN notices (state files for CA, TX, IL and NC, read with the standard library), GDELT DOC 2.0 news.
-2. Dedup on company + layoff month against `data/seen.csv`.
+1. Collect new layoff events: SEC EDGAR 8-K Item 2.05 and WARN notices (state files for CA, TX, IL and NC, read with the standard library). GDELT DOC 2.0 news only sets search priority and adds unverified links to `Reviewer Notes`; it never creates a candidate.
+2. Dedup on company + layoff month against `data/seen.csv`. The file is public, so it holds only `Candidate ID` and `First Seen`, never a name or outcome.
 3. For each new company, use the Claude API (web search tool, max 3 searches) to find a human-first statement made in the 12 months before the layoff.
-4. `verify.py` fetches both pages and checks the quote appears verbatim, dates parse, the statement predates the layoff, and the headcount appears in the layoff source.
-5. Each source check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only if both sources are `verified` or `needs_review`. If either is `needs_review`, the reason goes in `Reviewer Notes`. If either is `failed` or `unreachable`, nothing goes to Airtable; it is only logged, with the reason.
-6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`.
+4. `verify.py` fetches the statement page and checks the quote appears verbatim. The layoff side counts as verified by provenance, because our collectors fetched it from the official source; `Reviewer Notes` says which file or filing. An 8-K's layoff date (its filing date) and its headcount (read by `headcount.py`) are always flagged for the reviewer. An 8-K without one clear headcount or percentage is skipped.
+5. The statement check returns `verified`, `needs_review`, `failed` or `unreachable`. A candidate is created only for `verified` or `needs_review`. For `needs_review`, the reason goes in `Reviewer Notes`. For `failed` or `unreachable`, nothing goes to Airtable; only the reason is logged, without the company.
+6. Top 5 candidates per run go to Airtable as `Pending`, including any that need review. The run log is written to `logs/runs/`. Run logs, workflow output and artifacts are public: totals and fixed reasons only, never a name, quote, URL or Candidate ID of an unpublished candidate.
 7. A daily export appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
    A weekly cleanup then makes room in Airtable (see "Permanent record and cleanup").
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
@@ -46,7 +46,10 @@ Twice-daily GitHub Actions job:
 | `src/verify.py` | Deterministic checks, no LLM |
 | `src/airtable.py` | Airtable client: batched creates, reads of Approved and Rejected records, weekly cleanup of Rejected and published Approved records |
 | `src/export.py` | Appends Approved records to `data/entries.csv` and removes withdrawn ones |
-| `src/run.py` | Pipeline entry point |
+| `src/headcount.py` | Reads the size of a layoff from 8-K text with fixed rules |
+| `src/public_files.py` | Formats of the committed files, and the check before each commit. Standard library only |
+| `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup` |
+| `.github/workflows/` | One workflow for each job, and `commit.yml`, the only one with write access |
 | `site/` | Public static site for GitHub Pages |
 | `data/` | `entries.csv` (the permanent public record), `seen.csv` (dedup) |
 | `logs/runs/` | One JSON log per run |

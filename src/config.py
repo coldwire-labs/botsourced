@@ -106,8 +106,23 @@ AIRTABLE_MAX_DELETES_PER_CLEANUP = 100
 AIRTABLE_RECORD_LIMIT = 1_000
 AIRTABLE_RECORD_WARNING = 800
 
-# The permanent public record, as a path from the top of the repo.
+# The pipeline. How many days back each source is read. States publish notices late.
+EDGAR_LOOKBACK_DAYS = 7
+WARN_LOOKBACK_DAYS = 45
+GDELT_LOOKBACK_DAYS = 3
+# Scope: a layoff counts if it reaches either of these.
+MIN_EMPLOYEES = 50
+MIN_WORKFORCE_FRACTION = 0.05
+MAX_CANDIDATES_PER_RUN = 5
+# The same company seen this many months either side may be the same layoff.
+DUPLICATE_MONTHS = 3
+
+# Files the pipeline commits, as paths from the top of the repo. They are public.
+# The permanent public record:
 ENTRIES_CSV = "data/entries.csv"
+# The dedup list. It holds hashes, never company names:
+SEEN_CSV = "data/seen.csv"
+RUN_LOGS = "logs/runs"
 
 # Airtable field names. They must match scripts/setup_airtable.py exactly.
 FIELD_COMPANY = "Company"

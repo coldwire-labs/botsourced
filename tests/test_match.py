@@ -179,7 +179,7 @@ def test_request_has_the_caps_and_only_web_search() -> None:
     assert tool["type"] == "web_search_20260318"
     assert tool["max_uses"] == 3
     assert tool["allowed_callers"] == ["direct"]
-    assert "linkedin.com" in tool["blocked_domains"]
+    assert tool["blocked_domains"] == list(config.MATCH_BLOCKED_DOMAINS)
 
 
 def test_company_name_is_sent_only_as_json_data() -> None:

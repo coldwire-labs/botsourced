@@ -95,8 +95,13 @@ To cut off access completely, choose **Delete token** instead.
 
 - **The Claude API has no stored key.** GitHub Actions signs in with Workload Identity Federation, and local runs use the `ant` CLI sign-in. `src/match.py` refuses to run if `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, even to an empty value, because either one replaces federation.
 
+- **Everything GitHub Actions produces here is public:** run logs, workflow output and artifacts. They hold totals and fixed reasons only, never the name or text of an unpublished candidate.
+
 ## 4. Repo security settings
 
+- **Ruleset on `main`:** `protect-main` blocks deleting the branch and force pushes. Requiring pull requests as well would stop the workflows from committing.
+- **Actions permissions:** read-only by default. Only the job that calls Claude gets `id-token: write`, and only `commit.yml` gets `contents: write`.
+- **Pinned actions:** every action is pinned to a full commit SHA, with its version in a comment. Dependabot proposes updates.
 - **Private vulnerability reporting:** on. `SECURITY.md` sends people there, so keep it enabled (repo Settings, under the security section).
 - **Dependabot version updates:** `.github/dependabot.yml` checks pip packages and GitHub Actions weekly and opens pull requests. Review them like any other change. Dependabot is free.
 
@@ -110,6 +115,18 @@ source .venv/bin/activate
 pip install --require-hashes -r requirements-dev.txt
 python -m pytest
 ```
+
+### Running the pipeline by hand
+
+```sh
+python -m src.run pipeline --dry-run
+```
+
+A dry run collects, searches and checks as usual, then prints the candidates it would create. It makes no Airtable calls and changes no files, so it needs no Airtable token. **It does spend Claude credit**, up to the $0.16 cap, and needs the `ant` CLI sign-in. It can take over half an hour when GDELT is refusing requests.
+
+On your own computer it prints company names. In GitHub Actions it prints totals only, because that output is public.
+
+`python -m src.run pipeline`, `export` and `cleanup` without `--dry-run` make **live** Airtable calls and change files, so leave those to GitHub Actions.
 
 ### Checking the WARN collector
 
@@ -151,7 +168,118 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe requirements-dev.in
 
 `--allow-unsafe` locks `pip` and `setuptools`, which `pip-tools` needs. Add `--upgrade` to both commands to move indirect dependencies to newer versions. Commit the `.in` and `.txt` files together.
 
-## 6. Known limits
+## 6. The workflows
+
+| Workflow | Does | Commits |
+| --- | --- | --- |
+| `pipeline.yml` | Finds candidates and sends them to Airtable | `data/seen.csv`, its run log |
+| `export.yml` | Publishes Approved entries, withdraws Rejected ones | `data/entries.csv`, its run log |
+| `cleanup.yml` | Deletes old reviewed records from Airtable | Its run log |
+| `commit.yml` | Called by the other three. Checks their files and commits them | |
+
+- **One at a time:** the three share a concurrency group, and waiting runs queue up.
+- **How files are committed:** the first job hands its files over as an artifact. `src/public_files.py` refuses the whole artifact if it finds a link, a file that job may not change, or anything not in the exact format. Only the export may change `data/entries.csv`, and `data/seen.csv` can only grow.
+- **Conflicts:** the commit is rebased onto the latest `main` and pushed, with one retry. If `main` has a conflicting change, the job fails and nothing is pushed. Run the workflow again. A repeated pipeline run doesn't create duplicates in Airtable, but it pays for its searches again.
+- **Commits by the workflows don't start other workflows.** This is [how `GITHUB_TOKEN` works](https://docs.github.com/en/actions/concepts/security/github_token). A site deploy that runs on `push` would miss every export, so it also needs a `workflow_run` trigger on `Export`.
+
+### First test
+
+1. On your computer, run the dry run above and read the candidates.
+2. Push the workflows, then run a dry run on GitHub. This tests the Claude sign-in:
+
+   ```sh
+   gh workflow run pipeline.yml -f dry_run=true
+   gh run watch
+   ```
+
+3. Run it for real, then check Airtable and the new commit:
+
+   ```sh
+   gh workflow run pipeline.yml -f dry_run=false
+   ```
+
+4. Test the other two:
+
+   ```sh
+   gh workflow run export.yml
+   gh workflow run cleanup.yml
+   ```
+
+A manual pipeline run is a dry run unless you set `dry_run=false`.
+
+### Turning on the schedules
+
+The workflows have no schedule yet. After the tests above pass, add these blocks in a separate commit. In each file, `schedule` goes under `on:`, next to `workflow_dispatch:`. In the same commit, remove the "There is no schedule yet" comment from each file, and the `schedule:` check in `tests/test_workflows.py`.
+
+`pipeline.yml`, 7:17 AM and 7:17 PM every day:
+
+```yaml
+  schedule:
+    - cron: "17 7 * * *"
+      timezone: "America/New_York"
+    - cron: "17 19 * * *"
+      timezone: "America/New_York"
+```
+
+`export.yml`, 12:23 PM every day:
+
+```yaml
+  schedule:
+    - cron: "23 12 * * *"
+      timezone: "America/New_York"
+```
+
+`cleanup.yml`, 2:37 PM every Sunday:
+
+```yaml
+  schedule:
+    - cron: "37 14 * * 0"
+      timezone: "America/New_York"
+```
+
+- **Time zone:** GitHub reads cron times in the [`timezone`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) given, so daylight saving needs no change.
+- **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
+- **Scheduled pipeline runs are real runs,** not dry runs.
+
+### When a run fails
+
+A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs) the person who created the workflow, last edited its cron line, or last re-enabled it. Results from before the failure are still committed.
+
+| Exit code 1 | Warning in the log only |
+| --- | --- |
+| EDGAR fails | Any GDELT failure |
+| Any WARN state fails | WARN date gaps, missing EDGAR days |
+| Claude sign-in, a request or a search fails | A spending cap was reached |
+| Airtable fails, or a candidate breaks the entry rules | Invalid model answer, or a page `failed` or `unreachable` |
+| `data/seen.csv` is malformed, or a file can't be written | Single bad rows skipped |
+| The export refuses a record or stops | Cleanup warnings, such as 800 or more records |
+
+A state that stays down sends an email after every run until it is fixed or removed.
+
+### Reading a run log
+
+Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` shows how many layoffs reached each step and `reasons` says why some stopped.
+
+- **`waiting`** is how many new layoffs were not searched, because of the caps or a failure. They are tried again until they leave the look-back window: 7 days for SEC filings, 45 for WARN notices.
+- **Search order:** companies in AI layoff headlines first, then 8-Ks that give only a percentage, then the largest headcount.
+- **`edgar_no_clear_headcount`** counts 8-Ks skipped because their text has no single clear headcount or percentage.
+- **To see names,** do a dry run on your own computer.
+
+## 7. Known limits
+
+### Schedules stop after 60 days without activity
+
+GitHub [disables scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows) in a public repo after 60 days with no repository activity. Every run commits a log, which should count, but GitHub doesn't define "activity". If the schedules stop, turn each one back on:
+
+```sh
+gh workflow enable pipeline.yml
+gh workflow enable export.yml
+gh workflow enable cleanup.yml
+```
+
+### `data/seen.csv` can be guessed at
+
+It holds a hash of each company name and layoff month. Someone who guesses both can confirm that the pipeline looked at that layoff, but not what it found. To make the pipeline look at a layoff again, delete its line by hand.
 
 ### WARN notices
 
@@ -198,16 +326,15 @@ The collector reads free, public files from four states:
 
 `src/export.py` adds new `Approved` entries to the end of `data/entries.csv` and removes rows whose record is now `Rejected`. It never moves or changes any other row, and it doesn't commit. If nothing changed, it doesn't touch the file.
 
-`python -m src.export` makes **live** Airtable calls and changes the file, so it is meant for GitHub Actions. It prints the result as JSON: `added` and `withdrawn` Candidate IDs, `rejections`, `warnings`, the row count and the call count.
+`python -m src.run export` makes **live** Airtable calls and changes the file, so it is meant for GitHub Actions. It prints and logs `added` and `withdrawn` Candidate IDs, `rejections`, `warnings`, the row count and the call count.
 
 | What you see | What to do |
 | --- | --- |
 | Exit code 1, with `rejections` in the output | Valid changes were still written. Fix each listed record in Airtable, or delete it if it isn't needed. It fails every day until then |
-| Exit code 1, with `FAILED` | Nothing was written. If it names a line of `data/entries.csv`, fix that line or restore the file from git |
+| Exit code 1, with `export_failed` | Nothing was written. If it names a line of `data/entries.csv`, fix that line or restore the file from git |
 | A warning that a record was edited after it was published | The published row was not changed. If the edit is right, make it in `data/entries.csv` too |
 
-- **The workflow must commit the file even when the export exits with code 1.** Otherwise one bad record holds back every valid change.
-- **Stage only `data/entries.csv`.** A hard crash can leave `data/.entries.csv.tmp` behind. The next export that changes the file replaces it.
+- **The workflow commits the file even when the export exits with code 1.** Otherwise one bad record would hold back every valid change.
 - **Rejected wins:** if an Approved and a Rejected record share a Candidate ID, the entry is not published, and any published row is removed.
 - **Editing the file by hand:** use a text editor, not a spreadsheet, which changes the format. Keep the header, UTF-8 without a BOM, LF line endings and quotes only where CSV needs them. `% of Workforce` is `12.3` for 12.3%, and `Gap (weeks)` is whole weeks, rounded down. The export checks every row and stops at the first one it would not have written the same way, which also holds back withdrawals.
 - **Leading apostrophes:** a cell that a spreadsheet could run as a formula, such as one starting with `=`, `+`, `-` or `@`, gets one `'` in front. Remove that one apostrophe to get the exact text.
