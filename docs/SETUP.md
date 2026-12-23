@@ -43,11 +43,11 @@ Monthly API calls, for a 31-day month:
 | Job | Runs | Expected | Busiest | Worst case (hard caps) | Cap per run |
 | --- | --- | --- | --- | --- | --- |
 | Create candidates, twice a day | 62 | 124 | 124 | 372 | 6 |
-| Export Approved records, daily | 31 | 31 | 93 | 372 | 12 |
+| Export reviewed records, daily | 31 | 62 | 93 | 372 | 12 |
 | Cleanup, weekly | 5 | 40 | 50 | 110 | 22 |
-| **Total** | | **195** | **267** | **854** | |
+| **Total** | | **226** | **267** | **854** | |
 
-- **Expected:** every run has a candidate, and Airtable holds up to 100 Approved records and 200 records in total.
+- **Expected:** every run has a candidate, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
 - **Busiest:** every run creates 4 candidates, all are approved within a day, and the cleanup keeps up.
 - **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps.
 - **Not included:** extra runs by hand, and anything else that uses the workspace's API.
@@ -172,7 +172,7 @@ The collector reads free, public files from four states:
 
 ### Airtable
 
-`src/airtable.py` creates `Pending` candidates, reads `Approved` records and runs the weekly cleanup. It never sets a record to `Approved`.
+`src/airtable.py` creates `Pending` candidates, reads `Approved` and `Rejected` records and runs the weekly cleanup. It never sets a record to `Approved`.
 
 **`data/entries.csv` in git is the permanent record. Airtable is only the review queue**, because the Free plan holds 1,000 records. The weekly cleanup makes room by deleting:
 
@@ -185,14 +185,32 @@ The collector reads free, public files from four states:
 - **Ages count from creation.** Airtable doesn't store when a record was reviewed, so one rejected late can go at the next cleanup.
 - **Rejections are not published.** `data/seen.csv` stops them from coming back.
 - **The export appends and never rebuilds.** A published entry leaves Airtable after about 30 days, so rebuilding `data/entries.csv` from Airtable would lose it. The file needs a `Candidate ID` column with a valid ID in every row, or the cleanup stops with an error.
-- **Withdrawing a published entry:** set its Airtable record to `Rejected`. The export removes the row from `data/entries.csv`, and the cleanup keeps the record, with a warning, until the row is gone from the last commit. `src/export.py` isn't built yet, so for now remove the row by hand.
-- **After a record has left Airtable,** correct or remove the entry in `data/entries.csv` itself.
+- **Withdrawing a published entry:** set its Airtable record to `Rejected`. The export removes the row from `data/entries.csv`, and the cleanup keeps the record, with a warning, until the row is gone from the last commit.
+- **After a record has left Airtable,** correct or remove the entry in `data/entries.csv` itself. See [Export](#export-to-dataentriescsv) for the format.
 - **At most 100 deletions per cleanup,** oldest first. The rest wait a week.
 - **Record warning:** at 800 records or more after a cleanup, it returns a warning for the run log. Review the `Pending` records first. The count is taken weekly and covers the `Entries` table only. The 1,000 limit covers every table in the base, so delete any others.
 - **When the base is full,** Airtable refuses new records and the run fails.
 - **Duplicates:** the Candidate ID is made from the company name and layoff month, so two layoffs by one company in one month count as one.
-- **Edited records:** the export checks every Approved record again and reports any that break the rules, with the record ID and reason. Don't edit `Candidate ID`.
+- **Edited records:** the export checks every Approved record again and reports any that break the rules, with the record ID and reason. Editing a record after it is published doesn't change the published row. Don't edit `Candidate ID`.
 - **HTTP 429:** the code waits 31 seconds and tries once more. A second 429 means requests came too fast or the monthly calls are used up. Airtable's answer doesn't say which.
+
+### Export to data/entries.csv
+
+`src/export.py` adds new `Approved` entries to the end of `data/entries.csv` and removes rows whose record is now `Rejected`. It never moves or changes any other row, and it doesn't commit. If nothing changed, it doesn't touch the file.
+
+`python -m src.export` makes **live** Airtable calls and changes the file, so it is meant for GitHub Actions. It prints the result as JSON: `added` and `withdrawn` Candidate IDs, `rejections`, `warnings`, the row count and the call count.
+
+| What you see | What to do |
+| --- | --- |
+| Exit code 1, with `rejections` in the output | Valid changes were still written. Fix each listed record in Airtable, or delete it if it isn't needed. It fails every day until then |
+| Exit code 1, with `FAILED` | Nothing was written. If it names a line of `data/entries.csv`, fix that line or restore the file from git |
+| A warning that a record was edited after it was published | The published row was not changed. If the edit is right, make it in `data/entries.csv` too |
+
+- **The workflow must commit the file even when the export exits with code 1.** Otherwise one bad record holds back every valid change.
+- **Stage only `data/entries.csv`.** A hard crash can leave `data/.entries.csv.tmp` behind. The next export that changes the file replaces it.
+- **Rejected wins:** if an Approved and a Rejected record share a Candidate ID, the entry is not published, and any published row is removed.
+- **Editing the file by hand:** use a text editor, not a spreadsheet, which changes the format. Keep the header, UTF-8 without a BOM, LF line endings and quotes only where CSV needs them. `% of Workforce` is `12.3` for 12.3%, and `Gap (weeks)` is whole weeks, rounded down. The export checks every row and stops at the first one it would not have written the same way, which also holds back withdrawals.
+- **Leading apostrophes:** a cell that a spreadsheet could run as a formula, such as one starting with `=`, `+`, `-` or `@`, gets one `'` in front. Remove that one apostrophe to get the exact text.
 
 ### GDELT news
 

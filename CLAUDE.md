@@ -31,6 +31,7 @@ Twice-daily GitHub Actions job:
 7. A daily export appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
    A weekly cleanup then makes room in Airtable (see "Permanent record and cleanup").
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
+   Before it displays a cell, the site must remove exactly one leading apostrophe added by the CSV injection guard, using the same rule as `restore()` in `src/export.py`: remove one only if the cell starts with one or more apostrophes followed by `=`, `+`, `-`, `@`, a tab, a carriage return, or a full-width `＝`, `＋`, `－` or `＠`. Leave every other apostrophe alone, because quotes are verbatim.
 
 ## Repo layout
 
@@ -43,7 +44,7 @@ Twice-daily GitHub Actions job:
 | `src/collect_gdelt.py` | People-first statement and AI layoff news leads from the GDELT DOC API |
 | `src/match.py` | Claude API search for the human-first statement |
 | `src/verify.py` | Deterministic checks, no LLM |
-| `src/airtable.py` | Airtable client: batched creates, Approved reads, weekly cleanup of Rejected and published Approved records |
+| `src/airtable.py` | Airtable client: batched creates, reads of Approved and Rejected records, weekly cleanup of Rejected and published Approved records |
 | `src/export.py` | Appends Approved records to `data/entries.csv` and removes withdrawn ones |
 | `src/run.py` | Pipeline entry point |
 | `site/` | Public static site for GitHub Pages |
@@ -77,7 +78,7 @@ Twice-daily GitHub Actions job:
 **Airtable**
 - Free plan: 1,000 records per base, 1,000 API calls per month, 5 requests per second.
 - Batch writes in groups of 10. Never list the whole table to dedup; `data/seen.csv` is the dedup source.
-- The 1,000 calls are per workspace. Budget for a 31-day month: 195 expected, 267 busiest, 854 if every run reaches its hard cap. Caps per run, retries included: create 6, export 12, cleanup 22. The full table is in `docs/SETUP.md`; keep both in step with `config.py`.
+- The 1,000 calls are per workspace. Budget for a 31-day month: 226 expected, 267 busiest, 854 if every run reaches its hard cap. Caps per run, retries included: create 6, export 12, cleanup 22. The full table is in `docs/SETUP.md`; keep both in step with `config.py`.
 - Log the call count per run.
 
 **Permanent record and cleanup**

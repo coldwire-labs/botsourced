@@ -391,7 +391,7 @@ def test_second_429_stops_and_names_both_causes() -> None:
 @pytest.mark.parametrize("fault", [TimeoutError(), http_error(502), b"<html>", b"[]"])
 def test_reads_retry_a_temporary_failure(fault: Any) -> None:
     fake = FakeAirtable(faults=[fault])
-    assert airtable.read_approved(fake.client, TODAY) == airtable.ApprovedResult()
+    assert airtable.read_reviewed(fake.client, TODAY) == airtable.ReviewedResult()
     assert fake.client.request_count == 2
 
 
@@ -430,7 +430,7 @@ def test_refusals_are_not_retried() -> None:
 def test_odd_error_bodies_are_not_quoted(body: Any) -> None:
     fake = FakeAirtable(faults=[http_error(403, body)])
     with pytest.raises(airtable.AirtableError) as caught:
-        airtable.read_approved(fake.client, TODAY)
+        airtable.read_reviewed(fake.client, TODAY)
     assert str(caught.value) == "list records: HTTP 403"
 
 
@@ -442,7 +442,7 @@ def test_redirects_are_refused() -> None:
     assert any(isinstance(item, airtable.NoRedirects) for item in handlers)
     fake = FakeAirtable(faults=[http_error(302)])
     with pytest.raises(airtable.AirtableError, match="redirects are refused"):
-        airtable.read_approved(fake.client, TODAY)
+        airtable.read_reviewed(fake.client, TODAY)
     assert fake.client.request_count == 1
 
 
@@ -476,7 +476,7 @@ def test_slow_answers_are_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "AIRTABLE_DOWNLOAD_SECONDS", -1)
     fake = FakeAirtable()
     with pytest.raises(airtable.TemporaryError, match="TimeoutError"):
-        airtable.read_approved(fake.client, TODAY)
+        airtable.read_reviewed(fake.client, TODAY)
 
 
 # --- Secrets ---
@@ -514,7 +514,7 @@ def test_secrets_never_reach_errors_or_output(
 ) -> None:
     fake = FakeAirtable(faults=[make_fault(), make_fault()])
     with pytest.raises(airtable.AirtableError) as caught:
-        airtable.read_approved(fake.client, TODAY)
+        airtable.read_reviewed(fake.client, TODAY)
     output = capsys.readouterr()
     shown = "".join(traceback.format_exception(caught.value)) + repr(caught.value)
     shown += output.out + output.err + repr(fake.client)
@@ -522,27 +522,28 @@ def test_secrets_never_reach_errors_or_output(
     assert caught.value.__cause__ is None
 
 
-# --- Reading Approved records ---
+# --- Reading reviewed records ---
 
 
-def test_read_approved_returns_checked_records() -> None:
+def test_read_reviewed_returns_checked_records() -> None:
     fake = FakeAirtable()
     fake.add(approved_fields(**{"% of Workforce": 0.05}))
     fake.add(airtable.to_fields(candidates(1)[0], TODAY))
-    result = airtable.read_approved(fake.client, TODAY)
+    result = airtable.read_reviewed(fake.client, TODAY)
     assert result.rejections == []
     assert [item.entry for item in result.records] == [replace(ENTRY, workforce_fraction=0.05)]
     assert result.records[0].gap_weeks == 26
+    assert result.record_ids == {result.records[0].candidate_id: record_id(1)}
     body = fake.sent("list")[0]
-    assert body["filterByFormula"] == "{Status}='Approved'"
+    assert body["filterByFormula"] == "OR({Status}='Approved', {Status}='Rejected')"
     assert not {"Reviewer Notes", "Confidence"} & set(body["fields"])
 
 
-def test_read_approved_follows_pages() -> None:
+def test_read_reviewed_follows_pages() -> None:
     fake = FakeAirtable()
     for number in range(201):
         fake.add(approved_fields(f"Company {number}"))
-    assert len(airtable.read_approved(fake.client, TODAY).records) == 201
+    assert len(airtable.read_reviewed(fake.client, TODAY).records) == 201
     assert [body.get("offset") for body in fake.sent("list")] == [None, "100", "200"]
 
 
@@ -558,6 +559,7 @@ def test_read_approved_follows_pages() -> None:
         ({"Employees Cut": "120"}, "whole number"),
         ({"Confirmed AI-Related": True}, "without an AI statement URL"),
         ({"Confirmed AI-Related": "yes"}, "true or false"),
+        ({"Company": "(,)"}, "company has no name"),
         ({"Candidate ID": "edited"}, "Candidate ID"),
         ({"Gap (weeks)": 24}, "Gap (weeks)"),
         ({"Gap (weeks)": None}, "Gap (weeks)"),
@@ -570,7 +572,7 @@ def test_edited_records_that_break_the_rules_are_reported(
     fake = FakeAirtable()
     bad = fake.add(approved_fields(**changes))
     fake.add(approved_fields("Good Company"))
-    result = airtable.read_approved(fake.client, TODAY)
+    result = airtable.read_reviewed(fake.client, TODAY)
     assert result.rejections[0].source == bad
     assert reason in result.rejections[0].reason
     assert [item.entry.company for item in result.records] == ["Good Company"]
@@ -585,7 +587,7 @@ def test_only_approved_records_are_exported_even_if_the_filter_fails() -> None:
     fake = FakeAirtable()
     fake.broken_filter = True
     fake.add(approved_fields() | {"Status": "Pending"})
-    result = airtable.read_approved(fake.client, TODAY)
+    result = airtable.read_reviewed(fake.client, TODAY)
     assert result.records == []
     assert result.rejections[0].reason == "status is not Approved"
 
@@ -594,8 +596,31 @@ def test_approved_records_sharing_an_id_are_all_reported() -> None:
     fake = FakeAirtable()
     fake.add(approved_fields())
     fake.add(approved_fields())
-    result = airtable.read_approved(fake.client, TODAY)
+    result = airtable.read_reviewed(fake.client, TODAY)
     assert (len(result.records), len(result.rejections)) == (0, 2)
+
+
+def test_rejected_records_need_only_a_valid_id() -> None:
+    fake = FakeAirtable()
+    fake.add(small("Rejected", 7))
+    bad = [fake.add(small("Rejected", 8) | {"Candidate ID": value}) for value in ("edited", None)]
+    result = airtable.read_reviewed(fake.client, TODAY)
+    assert result.rejected_ids == {f"{7:032x}"}
+    assert [item.source for item in result.rejections] == bad
+    assert result.records == []
+    assert fake.client.request_count == 1
+
+
+@pytest.mark.parametrize("rejected_first", [True, False])
+def test_rejected_wins_over_approved(rejected_first: bool) -> None:
+    fake = FakeAirtable()
+    pair = [approved_fields() | {"Status": "Rejected"}, approved_fields()]
+    for fields in pair if rejected_first else reversed(pair):
+        fake.add(fields)
+    result = airtable.read_reviewed(fake.client, TODAY)
+    assert result.records == []
+    assert result.rejected_ids == {approved_fields()["Candidate ID"]}
+    assert "a Rejected record has the same" in result.rejections[0].reason
 
 
 def page(number: int, **changes: Any) -> bytes:
@@ -619,7 +644,7 @@ def page(number: int, **changes: Any) -> bytes:
 def test_broken_lists_are_refused(answers: list[bytes], message: str) -> None:
     fake = FakeAirtable(faults=answers)
     with pytest.raises(airtable.AirtableError, match=message):
-        airtable.read_approved(fake.client, TODAY)
+        airtable.read_reviewed(fake.client, TODAY)
 
 
 # --- Cleanup ---
