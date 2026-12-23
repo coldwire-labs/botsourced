@@ -330,6 +330,19 @@ def test_cached_tokens_count_as_input() -> None:
     assert match.count_input(usage) == 110_000
 
 
+def test_the_backfill_gives_its_own_caps() -> None:
+    events = [replace(EVENT, company=f"Acme {n}") for n in range(12)]
+    cheap = reply(searches=2, input_tokens=40_000, output_tokens=2_000)
+    caps = {"max_dollars": Decimal("0.50"), "max_companies": 10}
+    result = match.Matcher(FakeClient(cheap), no_refresh, TODAY, **caps).match(events)
+    assert len(result.statements) == 10
+    assert result.not_searched[0].reason == "reached 10 companies"
+    caps = {"max_dollars": Decimal("0.10"), "max_companies": 10}
+    result = match.Matcher(FakeClient(cheap), no_refresh, TODAY, **caps).match(events)
+    assert len(result.statements) == 2
+    assert result.not_searched[0].reason == "could pass $0.10 for the run"
+
+
 def test_run_stops_at_four_companies() -> None:
     # Cheap enough, at $0.025 each, that the count is reached before the ceiling.
     client = FakeClient(reply(searches=2, input_tokens=40_000, output_tokens=2_000))

@@ -1,5 +1,6 @@
 """Project constants: names, limits, model IDs and field names. Never holds secrets."""
 
+from datetime import date
 from decimal import Decimal
 
 PROJECT_NAME = "Botsourced"
@@ -62,6 +63,25 @@ COMPANY_STATEMENT_DOMAINS = (
     "sec.gov",
 )
 
+# The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
+BACKFILL_MAX_DOLLARS = Decimal("5.00")
+BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
+BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("2.50")
+# Months with a cap of their own. December 2026 has only 8 days of scheduled runs.
+BACKFILL_MONTH_DOLLARS = {"2026-12": Decimal("5.00")}
+BACKFILL_MAX_COMPANIES_PER_RUN = 10
+BACKFILL_MAX_WEEKS_PER_RUN = 4
+BACKFILL_MAX_TRIES_PER_WEEK = 2
+# Kept for each lead already found before another week is searched.
+BACKFILL_DOLLARS_PER_LEAD = Decimal("0.04")
+# The 52 weeks that end on this day. Moving it would lose track of the weeks already searched.
+BACKFILL_LAST_DAY = date(2026, 12, 23)
+BACKFILL_WEEKS = 52
+# How far a WARN notice's date may be from the date typed for a seed.
+SEED_WARN_DAYS = 14
+# Official WARN sites that don't end in .gov.
+WARN_OTHER_DOMAINS = ("illinoisworknet.com",)
+
 # Statements. A quote must be under 15 words.
 MATCH_MAX_QUOTE_WORDS = 14
 MATCH_BLOCKED_DOMAINS = (
@@ -90,6 +110,7 @@ VERIFY_BACKOFF_SECONDS = 2.0
 # and 5 requests per second. Raising a limit needs an update to the budget in docs/SETUP.md.
 AIRTABLE_URL = "https://api.airtable.com/v0"
 AIRTABLE_TABLE = "Entries"
+AIRTABLE_SEEDS_TABLE = "Seeds"
 AIRTABLE_MAX_REQUESTS_PER_SECOND = 4
 # Airtable's own limits for one request.
 AIRTABLE_BATCH_SIZE = 10
@@ -98,6 +119,11 @@ AIRTABLE_PAGE_SIZE = 100
 AIRTABLE_MAX_REQUESTS_PIPELINE = 7
 AIRTABLE_MAX_REQUESTS_EXPORT = 11
 AIRTABLE_MAX_REQUESTS_CLEANUP = 22
+AIRTABLE_MAX_REQUESTS_BACKFILL = 7
+# Also reads the Seeds table and writes its results, each with a retry.
+AIRTABLE_MAX_REQUESTS_SEEDS = 11
+# The most that all jobs may use. A backfill run won't start if it could pass this.
+AIRTABLE_MAX_REQUESTS_PER_MONTH = 900
 AIRTABLE_MAX_ATTEMPTS = 2
 # How many records one lookup of Pending records may ask for. One page, so one call.
 AIRTABLE_MAX_LOOKUPS = 100
@@ -156,5 +182,9 @@ FIELD_CONFIDENCE = "Confidence"
 FIELD_NOTES = "Reviewer Notes"
 # A formula added by hand after setup. Never written.
 FIELD_GAP = "Gap (weeks)"
+
+# The Seeds table also has Company, Layoff URL and Layoff Announced, with the names above.
+FIELD_US_EMPLOYEES = "US Employees Cut"
+FIELD_RESULT = "Result"
 
 LAYOFF_SOURCES = ("SEC 8-K", "WARN notice", "Company statement", "News")

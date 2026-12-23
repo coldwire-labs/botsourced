@@ -94,6 +94,7 @@ class World:
         self.airtable = FakeAirtable()
         self.calls: list[str] = []
         self.searched: list[str] = []
+        self.caps: list[dict[str, Any]] = []
 
     def give(self, name: str) -> Any:
         self.calls.append(name)
@@ -102,8 +103,8 @@ class World:
             raise value
         return value
 
-    def discover(self, matcher: Any, today: date) -> discover.DiscoveryResult:
-        assert today == TODAY
+    def discover(self, matcher: Any, today: date, start: Any = None) -> discover.DiscoveryResult:
+        assert today == TODAY and start is None
         return self.give("discovery")
 
     def find(self, events: Any) -> match.MatchResult:
@@ -147,6 +148,9 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(discover, "discover", world.discover)
 
     class FakeMatcher:
+        def __init__(self, **caps: Any) -> None:
+            world.caps.append(caps)
+
         match = staticmethod(world.find)
 
     monkeypatch.setattr(match, "Matcher", FakeMatcher)
@@ -556,6 +560,17 @@ def test_many_notices_are_cut_to_a_short_list() -> None:
 def test_a_notice_with_several_dates_is_flagged() -> None:
     (lead,) = run.warn_leads([notice(multiple_notice_dates=True)])
     assert "CHECK: the state lists several notice dates" in lead.notes[-1]
+
+
+@pytest.mark.parametrize(("found", "flagged"), [(False, True), (True, False), (None, False)])
+def test_a_statement_date_that_is_not_on_the_page_is_flagged(
+    found: bool | None, flagged: bool
+) -> None:
+    (lead,) = run.warn_leads([notice()])
+    said = statement(lead.event)
+    checked = verify.Verification(said, verify.Status.VERIFIED, "", said.url, NOW, found)
+    notes = run.to_candidate(lead, said, checked).reviewer_notes
+    assert ("CHECK: Statement Date is Claude's" in notes) is flagged
 
 
 def test_an_8k_uses_a_clear_headcount_and_is_always_flagged() -> None:

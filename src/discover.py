@@ -8,7 +8,6 @@ Web pages and the model's answer are untrusted. Each URL must be one that the se
 A layoff that fails a check is dropped, never fixed.
 """
 
-import calendar
 import json
 import re
 import time
@@ -157,11 +156,11 @@ class PageProblem(Exception):
 # --- Asking ---
 
 
-def build_request(today: date) -> dict[str, Any]:
-    """Return the arguments for one Messages API request."""
+def build_request(start: date, end: date) -> dict[str, Any]:
+    """Return the arguments for one Messages API request, for layoffs announced in a window."""
     question = {
-        "earliest_announcement_date": f"{earliest_day(today)}",
-        "latest_announcement_date": f"{today}",
+        "earliest_announcement_date": f"{start}",
+        "latest_announcement_date": f"{end}",
     }
     return {
         "model": config.CLAUDE_MODEL,
@@ -209,7 +208,7 @@ def read_response(response: Any) -> tuple[list[Any], set[str]]:
     return answer["layoffs"], urls
 
 
-def parse_proposal(raw: Any, found: set[str], today: date) -> Proposal:
+def parse_proposal(raw: Any, found: set[str], start: date, end: date) -> Proposal:
     """Validate one layoff. Raises InvalidAnswerError with a reason that is safe to log."""
     if not isinstance(raw, dict) or raw.keys() != PROPERTIES.keys():
         raise InvalidAnswerError("layoff does not have the expected fields")
@@ -234,18 +233,18 @@ def parse_proposal(raw: Any, found: set[str], today: date) -> Proposal:
         raise InvalidAnswerError("layoff has no URL")
     # Sorting keeps Claude's order unless only the second page is clearly the company's.
     urls.sort(key=lambda url: source_of(url, company) != COMPANY_STATEMENT)
-    day = _parse_day(raw["announced_on"], today)
+    day = _parse_day(raw["announced_on"], start, end)
     return Proposal(company, day, employees, fraction, tuple(dict.fromkeys(urls)))
 
 
-def _parse_day(value: str | None, today: date) -> date:
+def _parse_day(value: str | None, start: date, end: date) -> date:
     if not value or not match.ISO_DATE.fullmatch(value):
         raise InvalidAnswerError("announcement date is not YYYY-MM-DD")
     try:
         day = date.fromisoformat(value)
     except ValueError as error:
         raise InvalidAnswerError("announcement date does not exist") from error
-    if not earliest_day(today) <= day <= today:
+    if not start <= day <= end:
         raise InvalidAnswerError("announcement date is outside the window")
     return day
 
@@ -307,7 +306,7 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
         "CHECK: Layoff Date is the date of the announcement, not the day jobs end.",
         "CHECK: the number may be worldwide. This project covers layoffs in the US.",
     ]
-    if not has_date(proposal.announced_on, text, page.html):
+    if not verify.has_date(proposal.announced_on, text, page.html):
         notes.append("CHECK: the announcement date is Claude's. It was not found on the page.")
     if not all(is_exact for _, is_exact in mentions):
         notes.append("CHECK: the page gives a range or an upper limit, not an exact number.")
@@ -320,21 +319,6 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
     )
 
 
-def has_date(day: date, text: str, html: str) -> bool:
-    """Look for the date in the text as people write it, or in the page's own data."""
-    if f"{day}" in html:
-        return True
-    month = calendar.month_name[day.month]
-    names = rf"(?:{month}|{month[:3]}\.?|{month[:4]}\.?)"
-    number = rf"0?{day.day}"
-    forms = (
-        rf"\b{names} {number}(?:st|nd|rd|th)?,? {day.year}\b",
-        rf"\b{number}(?:st|nd|rd|th)? {names},? {day.year}\b",
-        rf"\b0?{day.month}/{number}/{day.year}\b",
-    )
-    return any(re.search(form, text, re.IGNORECASE) for form in forms)
-
-
 # --- Running ---
 
 
@@ -343,11 +327,17 @@ def discover(
     today: date,
     pages: verify.PageClient | None = None,
     clock: Callable[[], float] = time.monotonic,
+    start: date | None = None,
 ) -> DiscoveryResult:
-    """Search once, then check every page. Adds the cost to the matcher's total for the run."""
+    """Search once, then check every page. Adds the cost to the matcher's total for the run.
+
+    The window ends on today, and starts a few days earlier unless start is given. The backfill
+    passes the last day of a past week as today.
+    """
+    start = start or earliest_day(today)
     result = DiscoveryResult()
     try:
-        response = matcher.send(build_request(today))
+        response = matcher.send(build_request(start, today))
     except (anthropic.APIConnectionError, anthropic.InternalServerError) as error:
         # The request may have run and been billed, so count what is set aside for one.
         result.dollars = config.MATCH_RESERVE_DOLLARS
@@ -372,7 +362,7 @@ def discover(
         result.reasons[f"discovery: {error}"] += 1
         return result
     result.counts["discovery_found"] = len(layoffs)
-    _check_all(layoffs, urls, today, result, pages or verify.PageClient(), clock)
+    _check_all(layoffs, urls, (start, today), result, pages or verify.PageClient(), clock)
     result.counts["discovery_leads"] = len(result.found)
     return result
 
@@ -380,7 +370,7 @@ def discover(
 def _check_all(
     layoffs: list[Any],
     urls: set[str],
-    today: date,
+    window: tuple[date, date],
     result: DiscoveryResult,
     pages: verify.PageClient,
     clock: Callable[[], float],
@@ -392,7 +382,7 @@ def _check_all(
             result.warnings.append("discovery_incomplete")
             return
         try:
-            proposal = parse_proposal(raw, urls, today)
+            proposal = parse_proposal(raw, urls, *window)
         except InvalidAnswerError as error:
             result.counts["discovery_invalid"] += 1
             result.reasons[f"discovery: {error}"] += 1

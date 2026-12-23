@@ -1,7 +1,8 @@
 """Airtable client: creates Pending candidates, reads reviewed records, and cleans up weekly.
 
 The code never sets a record to Approved. Only a person does. The one field it ever changes in
-an existing record is Reviewer Notes, and only while the record is Pending.
+an existing entry is Reviewer Notes, and only while the entry is Pending. In the Seeds table it
+fills in Result and nothing else.
 
 Records read back are checked again, because a reviewer may have edited them.
 
@@ -24,6 +25,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -240,7 +242,12 @@ class AirtableClient:
         # Every attempt counts: Airtable doesn't say whether refused calls use up the quota.
         self.request_count = 0
 
-    def list_records(self, fields: Iterable[str], formula: str | None = None) -> Iterator[Record]:
+    def list_records(
+        self,
+        fields: Iterable[str],
+        formula: str | None = None,
+        table: str = config.AIRTABLE_TABLE,
+    ) -> Iterator[Record]:
         """Yield every matching record. The formula goes in the body, never in a URL."""
         body: dict[str, Any] = {"fields": list(fields), "pageSize": config.AIRTABLE_PAGE_SIZE}
         if formula is not None:
@@ -248,7 +255,7 @@ class AirtableClient:
         seen: set[str] = set()
         offsets: set[str] = set()
         while True:
-            answer = self._call("list records", "POST", "/listRecords", body)
+            answer = self._call("list records", "POST", "/listRecords", body, table=table)
             for raw in _records(answer, "list records"):
                 record = _parse_record(raw)
                 # Airtable can restart a list from the beginning if it times out.
@@ -276,15 +283,22 @@ class AirtableClient:
 
     def update_notes(self, notes: dict[str, str]) -> None:
         """Replace the Reviewer Notes of up to 10 records, by record ID. Changes nothing else."""
-        _check_batch(list(notes))
-        if not all(RECORD_ID.fullmatch(record_id) for record_id in notes):
+        self._update(config.AIRTABLE_TABLE, config.FIELD_NOTES, notes)
+
+    def update_results(self, results: dict[str, str]) -> None:
+        """Fill in the Result of up to 10 rows of the Seeds table. Changes nothing else."""
+        self._update(config.AIRTABLE_SEEDS_TABLE, config.FIELD_RESULT, results)
+
+    def _update(self, table: str, name: str, values: dict[str, str]) -> None:
+        _check_batch(list(values))
+        if not all(RECORD_ID.fullmatch(record_id) for record_id in values):
             raise AirtableError("update records: a record ID is invalid")
-        rows = [{"id": key, "fields": {config.FIELD_NOTES: text}} for key, text in notes.items()]
+        rows = [{"id": key, "fields": {name: text}} for key, text in values.items()]
         # PATCH leaves every field that isn't named alone. PUT would clear them.
         body = {"records": rows, "typecast": False}
-        answer = self._call("update records", "PATCH", "", body)
+        answer = self._call("update records", "PATCH", "", body, table=table)
         updated = {_parse_record(raw).record_id for raw in _records(answer, "update records")}
-        if updated != set(notes):
+        if updated != set(values):
             raise AirtableError("update records: the answer doesn't match what was sent")
 
     def delete(self, record_ids: list[str]) -> None:
@@ -313,12 +327,13 @@ class AirtableClient:
         path: str,
         body: dict[str, Any] | None = None,
         repeatable: bool = True,
+        table: str = config.AIRTABLE_TABLE,
     ) -> dict[str, Any]:
         """Send a request, retrying a 429, and other temporary failures if repeatable."""
         for attempt in range(1, config.AIRTABLE_MAX_ATTEMPTS + 1):
             last = attempt == config.AIRTABLE_MAX_ATTEMPTS
             try:
-                return self._request(action, method, path, body)
+                return self._request(action, method, table + path, body)
             except RateLimitedError:
                 if last:
                     raise
@@ -339,7 +354,7 @@ class AirtableClient:
         self._next_start = self._clock() + 1 / config.AIRTABLE_MAX_REQUESTS_PER_SECOND
         self.request_count += 1
         request = urllib.request.Request(
-            f"{config.AIRTABLE_URL}/{self._credentials.base_id}/{config.AIRTABLE_TABLE}{path}",
+            f"{config.AIRTABLE_URL}/{self._credentials.base_id}/{path}",
             data=None if body is None else json.dumps(body).encode(),
             method=method,
             headers={
@@ -688,6 +703,26 @@ def read_pending(candidate_ids: Iterable[str], client: AirtableClient) -> dict[s
         found = PendingRecord(record.record_id, identifier, source, url, notes)
         pending.setdefault(identifier, found)
     return pending
+
+
+def read_seeds(client: AirtableClient) -> dict[str, dict[str, Any]]:
+    """Return the fields of the next seeds without a Result, by record ID. Not yet checked."""
+    fields = (
+        config.FIELD_COMPANY,
+        config.FIELD_LAYOFF_URL,
+        config.FIELD_LAYOFF_ANNOUNCED,
+        config.FIELD_US_EMPLOYEES,
+        config.FIELD_RESULT,
+    )
+    # An empty row is one that nobody has filled in yet.
+    formula = f"AND({{{config.FIELD_RESULT}}}='', {{{config.FIELD_COMPANY}}}!='')"
+    found = (
+        record
+        for record in client.list_records(fields, formula, config.AIRTABLE_SEEDS_TABLE)
+        if record.fields.get(config.FIELD_COMPANY) and not record.fields.get(config.FIELD_RESULT)
+    )
+    # Stops after one batch, so that one update can answer them all.
+    return {record.record_id: record.fields for record in islice(found, config.AIRTABLE_BATCH_SIZE)}
 
 
 def clean_notes(text: str) -> str:

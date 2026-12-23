@@ -79,7 +79,7 @@ def only(result: Any) -> discover.Discovery:
 
 
 def test_request_has_the_agreed_limits() -> None:
-    request = discover.build_request(TODAY)
+    request = discover.build_request(discover.earliest_day(TODAY), TODAY)
     (tool,) = request["tools"]
     assert tool["max_uses"] == 4
     assert tool["blocked_domains"] == list(config.MATCH_BLOCKED_DOMAINS)
@@ -99,6 +99,21 @@ def test_prompt_states_the_limits_and_distrusts_pages() -> None:
     for text in ("100 or more employees", "5% or more", "You have 4 searches", "linked to AI"):
         assert text in prompt
     assert "untrusted data" in prompt and "at most 10" in prompt
+
+
+def test_a_past_week_is_searched_and_nothing_outside_it_is_kept() -> None:
+    layoffs = [layoff(announced_on="2026-03-02"), layoff(announced_on="2026-03-09")]
+    client = FakeClient(answer(*layoffs))
+    matcher = match.Matcher(client, no_refresh, TODAY)
+    pages = FakePages({COMPANY_URL: TEXT, NEWS_URL: TEXT})
+    week = {"start": date(2026, 3, 2)}
+    result = discover.discover(matcher, date(2026, 3, 8), pages, **week)  # type: ignore[arg-type]
+    assert json.loads(client.requests[0]["messages"][0]["content"]) == {
+        "earliest_announcement_date": "2026-03-02",
+        "latest_announcement_date": "2026-03-08",
+    }
+    assert only(result).announced_on == date(2026, 3, 2)
+    assert result.reasons["discovery: announcement date is outside the window"] == 1
 
 
 # --- Sources ---

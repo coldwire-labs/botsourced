@@ -142,6 +142,19 @@ def check_html(html: str, quote: str = QUOTE, company: str = "Acme Rockets Inc")
 # Results
 
 
+@pytest.mark.parametrize(
+    ("body", "found"),
+    [(PAGE, False), (f"{PAGE}<p>June 15, 2026</p>", True), (f"{PAGE}<!--2026-06-15-->", True)],
+)
+def test_looks_for_the_statement_date(net: FakeNet, body: str, found: bool) -> None:
+    assert run(net, http(body)).has_statement_date is found
+
+
+def test_no_page_text_means_the_date_was_not_checked(net: FakeNet) -> None:
+    pdf = http(b"%PDF-1.7", content_type="application/pdf")
+    assert run(net, pdf).has_statement_date is None
+
+
 def test_verified(net: FakeNet) -> None:
     result = run(net, http())
     assert (result.status, result.reason, result.final_url) == (Status.VERIFIED, "", URL)
