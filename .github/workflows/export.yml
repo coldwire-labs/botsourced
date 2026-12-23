@@ -1,9 +1,11 @@
 # Publishes Approved entries to data/entries.csv and withdraws Rejected ones.
-# There is no schedule yet: docs/SETUP.md has the block to add after testing.
 name: Export
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "23 12 * * *"
+      timezone: "America/New_York"
 
 permissions:
   contents: read

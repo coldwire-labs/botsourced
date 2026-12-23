@@ -20,7 +20,7 @@ Scope at launch: US only; layoffs of 50+ employees or 5%+ of staff; statement ma
 
 ## Architecture
 
-Twice-daily GitHub Actions job:
+GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM, and the cleanup at 2:37 PM on Sundays, all New York time (`America/New_York`). Scheduled pipeline runs are real runs. `commit.yml` has no schedule. A test checks the exact cron lines. The steps:
 
 1. Collect new layoff events from official sources: SEC EDGAR 8-K Item 2.05 and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Then `discover.py` makes one Claude web search request for layoffs of 100+ employees or 5%+ of staff announced in the last 3 days. Code fetches each page and keeps the lead only if the company name and the number are on it, in a sentence about job cuts.
 2. Dedup on company + layoff month against `data/seen.csv`. The file is public, so it holds only `Candidate ID` and `First Seen`, never a name or outcome. An announcement within 3 months of an unseen 8-K or WARN notice is folded into it, and the official source stays the main one. If an earlier record of the same layoff is still `Pending`, the new source is added to its `Reviewer Notes` and no new record is made. Otherwise the lead goes on as a new layoff, flagged as a possible duplicate.

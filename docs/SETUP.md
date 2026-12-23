@@ -229,39 +229,21 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe requirements-dev.in
 
 A manual pipeline run is a dry run unless you set `dry_run=false`.
 
-### Turning on the schedules
+### Schedules
 
-The workflows have no schedule yet. After the tests above pass, add these blocks in a separate commit. In each file, `schedule` goes under `on:`, next to `workflow_dispatch:`. In the same commit, remove the "There is no schedule yet" comment from each file, and the `schedule:` check in `tests/test_workflows.py`.
+The schedules are on. Each one is under `on:` in its workflow file, and starts from the version on `main`:
 
-`pipeline.yml`, 7:17 AM and 7:17 PM every day:
+| Workflow | When, New York time | Cron |
+| --- | --- | --- |
+| `pipeline.yml` | 7:17 AM and 7:17 PM every day | `17 7 * * *` and `17 19 * * *` |
+| `export.yml` | 12:23 PM every day | `23 12 * * *` |
+| `cleanup.yml` | 2:37 PM every Sunday | `37 14 * * 0` |
 
-```yaml
-  schedule:
-    - cron: "17 7 * * *"
-      timezone: "America/New_York"
-    - cron: "17 19 * * *"
-      timezone: "America/New_York"
-```
-
-`export.yml`, 12:23 PM every day:
-
-```yaml
-  schedule:
-    - cron: "23 12 * * *"
-      timezone: "America/New_York"
-```
-
-`cleanup.yml`, 2:37 PM every Sunday:
-
-```yaml
-  schedule:
-    - cron: "37 14 * * 0"
-      timezone: "America/New_York"
-```
-
+- **To change a time,** edit the workflow file, `SCHEDULES` in `tests/test_workflows.py` and this table together.
+- **To pause one,** run `gh workflow disable pipeline.yml`, and `gh workflow enable pipeline.yml` to start it again. While it is disabled, it can't be run by hand either.
 - **Time zone:** GitHub reads cron times in the [`timezone`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) given, so daylight saving needs no change.
 - **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
-- **Scheduled pipeline runs are real runs,** not dry runs.
+- **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
 
 ### When a run fails
 
