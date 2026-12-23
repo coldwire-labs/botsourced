@@ -1,5 +1,7 @@
 """Project constants: names, limits, model IDs and field names. Never holds secrets."""
 
+from decimal import Decimal
+
 PROJECT_NAME = "Botsourced"
 
 # SEC EDGAR. The SEC allows 10 requests per second; we stay at half of that.
@@ -33,3 +35,37 @@ GDELT_TIMEOUT_SECONDS = 30
 GDELT_DOWNLOAD_SECONDS = 60
 GDELT_MAX_ATTEMPTS = 3
 GDELT_BACKOFF_SECONDS = 30.0
+
+# Claude API. Prices are US dollars, from https://platform.claude.com/docs/en/about-claude/pricing
+CLAUDE_MODEL = "claude-haiku-5-5"
+CLAUDE_EFFORT = "medium"
+# Applies to each model call. One request with searches makes several calls.
+CLAUDE_MAX_TOKENS = 8_000
+CLAUDE_TIMEOUT_SECONDS = 90
+CLAUDE_SEARCH_PRICE = Decimal("0.01")
+# Input and output prices per million tokens, for short prompts and for longer ones.
+CLAUDE_LONG_PROMPT_TOKENS = 100_000
+CLAUDE_PRICES = (Decimal("0.10"), Decimal("0.50"))
+CLAUDE_LONG_PROMPT_PRICES = (Decimal("0.50"), Decimal("2.50"))
+
+# Spending caps. Raising any of them needs maintainer approval and an update to docs/SETUP.md.
+MATCH_MAX_SEARCHES_PER_COMPANY = 3
+MATCH_MAX_COMPANIES_PER_RUN = 4
+MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.16")
+# Set aside before each company. The run stops if this would pass the ceiling above.
+MATCH_RESERVE_DOLLARS = Decimal("0.08")
+
+# Statements. A quote must be under 15 words.
+MATCH_MAX_QUOTE_WORDS = 14
+MATCH_BLOCKED_DOMAINS = (
+    "bsky.app",
+    "facebook.com",
+    "instagram.com",
+    "linkedin.com",
+    "reddit.com",
+    "threads.net",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "youtube.com",
+)
