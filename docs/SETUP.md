@@ -59,6 +59,12 @@ Monthly API calls, for a 31-day month:
 | --- | --- |
 | `AIRTABLE_TOKEN` | GitHub repository secret, and the local `.env` file |
 | `AIRTABLE_BASE_ID` | The same two places. It can't open the base by itself, but keep it out of the repo |
+| `ANTHROPIC_FEDERATION_RULE_ID` | GitHub repository secret |
+| `ANTHROPIC_ORGANIZATION_ID` | GitHub repository secret |
+| `ANTHROPIC_SERVICE_ACCOUNT_ID` | GitHub repository secret |
+| `ANTHROPIC_WORKSPACE_ID` | GitHub repository secret |
+
+The four `ANTHROPIC_` IDs can't sign in by themselves, so they don't need rotating. They are secrets and not GitHub Actions variables because this repo's Actions logs are public, and GitHub hides secrets in logs but not variables. Add or change one with `gh secret set NAME`. The values are in the Claude Console, with the federation rule.
 
 `.env` is ignored by git. The code reads both values from the environment and does not load `.env` by itself yet. Never put either one in a shell profile or export it in a terminal.
 
@@ -253,6 +259,18 @@ A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/work
 | Airtable fails, or a candidate breaks the entry rules | Invalid model answer, or a page `failed` or `unreachable` |
 | `data/seen.csv` is malformed, or a file can't be written | Single bad rows skipped |
 | The export refuses a record or stops | Cleanup warnings, such as 800 or more records |
+
+The log gives the kind of failure for each source, never a URL or page text:
+
+| In `errors` | Meaning |
+| --- | --- |
+| `warn_failed: CA HTTP 403` | The site refused the request. HTTP 403 usually means that it blocks us |
+| `warn_failed: CA timeout` | The site was too slow. It often works in the next run |
+| `warn_failed: CA ParseError`, or another error name | The file could not be read, or the connection failed |
+| `warn_failed: CA WarnError` | The file broke one of our own checks, so its format has probably changed |
+| `edgar_failed: HTTP 403` | The same codes, for SEC EDGAR |
+
+For the full message, run `python -m src.collect_warn` on your own computer. **Never change the User-Agent or disguise the client to get past a block.** If a state blocks us, drop the state.
 
 A state that stays down sends an email after every run until it is fixed or removed.
 

@@ -288,7 +288,8 @@ def collect_leads(today: date, now: datetime, report: Report) -> dict[str, Lead]
         try:
             leads += collect(today, report)
         except Exception as error:  # Any error, even a bug, must not lose the other source.
-            report.error(f"{name}_failed", error)
+            report.error(f"{name}_failed: {collect_edgar.failure_kind(error)}")
+            report.detail(f"{name}: {error}")
     merged = merge_leads(leads, report)
     try:
         add_news(merged.values(), _collect_gdelt(merged.values(), now, report))
@@ -319,7 +320,7 @@ def _collect_warn(today: date, report: Report) -> list[Lead]:
     report.counts["warn_skipped"] = len(found.rejections)
     report.counts["warn_gaps"] = len(found.gaps)
     for failure in found.failures:
-        report.error(f"warn_failed: {failure.state}")
+        report.error(f"warn_failed: {failure.state} {failure.kind}")
         report.detail(f"{failure.state}: {failure.reason}")
     if found.gaps:
         report.warnings.append("warn_gaps")

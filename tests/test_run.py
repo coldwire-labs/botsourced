@@ -208,7 +208,9 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
     world.warn.notices = [notice(name, 900 - n) for n, name in enumerate(names)]
     world.warn.rejections = [collect_warn.Rejection("CA row 4: Frobozz", "date is missing")]
     world.warn.gaps = ["CA: the file starts at Frobozz"]
-    world.warn.failures = [collect_warn.StateFailure("TX", "HTTP 500 for https://frobozz.example")]
+    world.warn.failures = [
+        collect_warn.StateFailure("TX", "HTTP 500 for https://frobozz.example", "HTTP 500")
+    ]
     world.edgar = collect_edgar.EdgarError("HTTP 403 for https://www.sec.gov/frobozz")
     world.gdelt = collect_gdelt.GdeltError("Frobozz")
 
@@ -236,7 +238,7 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
     log = world.log()
     assert log["errors"] == [
         "edgar_failed: EdgarError",
-        "warn_failed: TX",
+        "warn_failed: TX HTTP 500",
         "claude_failed: BadRequestError HTTP 400",
         "verify_crashed: ValueError",
     ]
@@ -272,10 +274,27 @@ def test_edgar_failure_keeps_warn_results_and_exits_1(world: World) -> None:
     assert len(world.rows()) == 1
 
 
-def test_warn_state_failure_keeps_the_others_and_exits_1(world: World) -> None:
-    world.warn.failures = [collect_warn.StateFailure("NC", "down")]
+@pytest.mark.parametrize("kind", ["HTTP 403", "timeout", "ParseError"])
+def test_warn_state_failure_keeps_the_others_and_exits_1(kind: str, world: World) -> None:
+    world.warn.failures = [collect_warn.StateFailure("NC", "down", kind)]
     assert go(world) == 1
     assert len(world.rows()) == 1
+    # log() also runs check_log.
+    assert world.log()["errors"] == [f"warn_failed: NC {kind}"]
+
+
+@pytest.mark.parametrize("source", ["edgar", "warn"])
+@pytest.mark.parametrize(
+    ("cause", "kind"), [(http_error(403), "HTTP 403"), (TimeoutError("slow"), "timeout")]
+)
+def test_a_source_failure_is_logged_by_its_kind(
+    source: str, cause: Exception, kind: str, world: World
+) -> None:
+    failure = collect_edgar.EdgarError("Gave up on https://www.sec.gov/frobozz")
+    failure.__cause__ = cause
+    setattr(world, source, failure)
+    assert go(world) == 1
+    assert world.log()["errors"] == [f"{source}_failed: {kind}"]
 
 
 def test_gaps_and_missing_days_are_warnings(world: World) -> None:

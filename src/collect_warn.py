@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
 from src import config, xlsx
-from src.collect_edgar import clean_line
+from src.collect_edgar import clean_line, failure_kind
 
 CA_DOMAIN = "edd.ca.gov"
 CA_PAGE = "https://edd.ca.gov/en/jobs_and_training/Layoff_Services_WARN/"
@@ -128,6 +128,8 @@ class StateFailure:
 
     state: str
     reason: str
+    # A fixed code for the public log, because the reason can hold a URL or page text.
+    kind: str
 
 
 @dataclass
@@ -243,7 +245,9 @@ class WarnClient:
                 if len(body) > config.WARN_MAX_BYTES:
                     raise WarnError(f"File over {config.WARN_MAX_BYTES} bytes: {url}")
                 if self._clock() > deadline:
-                    raise WarnError(f"Took over {config.WARN_DOWNLOAD_SECONDS} seconds: {url}")
+                    # The cause gives it the kind "timeout" without making it a retry.
+                    reason = f"Took over {config.WARN_DOWNLOAD_SECONDS} seconds: {url}"
+                    raise WarnError(reason) from TimeoutError()
             expected = response.headers.get("Content-Length")
         if expected and expected.isdigit() and len(body) < int(expected):
             raise http.client.IncompleteRead(bytes(body), int(expected) - len(body))
@@ -571,7 +575,7 @@ def collect(
             found = _collect_state(state, client, start, end, today)
         except Exception as error:  # Any error, even a bug, must not lose the other states.
             reason = clean_line(f"{type(error).__name__}: {error}")[:300]
-            result.failures.append(StateFailure(state, reason))
+            result.failures.append(StateFailure(state, reason, failure_kind(error)))
             continue
         result.notices.extend(found.notices)
         result.rejections.extend(found.rejections)
