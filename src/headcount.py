@@ -1,4 +1,4 @@
-"""Read the size of a layoff from the text of an 8-K, with fixed rules. No LLM.
+"""Read the size of a layoff from text, with fixed rules. No LLM.
 
 An 8-K gives its numbers only in prose. A number is used only if the text has a single clear
 one. Ranges, upper limits and total staff numbers are refused, and so is a text with two
@@ -16,6 +16,11 @@ SENTENCE_END = re.compile(r"(?<=[.;!?])\s+(?=[A-Z])|\n")
 CUT = re.compile(
     r"\b(?:reduc|eliminat|terminat|lay(?:ing)?[ -]?off|laid off|layoff|cut|separat|sever"
     r"|displac|impact|affect|depart)",
+    re.IGNORECASE,
+)
+
+NEWS_CUT = re.compile(
+    r"\b(?:shed(?:s|ding)?|slash|ax(?:e[sd]?|ing)|let(?:s|ting)? go|job loss|downsiz|redundan)",
     re.IGNORECASE,
 )
 
@@ -101,6 +106,34 @@ def read_headcount(text: str) -> Headcount | None:
     used += [percents[fraction]] if fraction is not None else []
     sentences = tuple(dict.fromkeys(sentence.strip()[:MAX_SENTENCE_LENGTH] for sentence in used))
     return Headcount(employees, fraction, sentences)
+
+
+def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] | None:
+    """Return the sentence about job cuts that has this number, and whether it is exact.
+
+    It is not exact if the text says "up to" or gives a range. A total number of staff is not
+    a match. The text is a news page or press release, which uses more words for cuts.
+    """
+    if is_percent:
+        written = rf"{re.escape(f'{number:g}')}(?:\.0)?"
+        after = r" ?(?:%|percent\b|per cent\b)"
+    else:
+        written = rf"(?:{int(number):,}|{int(number)})"
+        after = r"(?![\d.,]*\d)(?! ?(?:%|percent|per cent|million|billion))\b"
+    pattern = re.compile(rf"(?<![\w$.,])(?P<number>{written}){after}", re.IGNORECASE)
+    unclear = ""
+    for sentence in SENTENCE_END.split(text):
+        if not (CUT.search(sentence) or NEWS_CUT.search(sentence)):
+            continue
+        for match in pattern.finditer(sentence):
+            before = _before(match)
+            if not is_percent and TOTAL.search(before):
+                continue
+            shown = sentence.strip()[:MAX_SENTENCE_LENGTH]
+            if not UNCLEAR.search(before):
+                return shown, True
+            unclear = unclear or shown
+    return (unclear, False) if unclear else None
 
 
 def _only[T](found: dict[T | None, str]) -> T | None:

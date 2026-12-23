@@ -1,4 +1,4 @@
-"""Pipeline entry point: collect, dedup, match, verify, then submit candidates for review.
+"""Pipeline entry point: collect, discover, dedup, match, verify, then submit for review.
 
     python -m src.run pipeline [--dry-run]
     python -m src.run export
@@ -27,9 +27,9 @@ from typing import Any
 from src import (
     airtable,
     collect_edgar,
-    collect_gdelt,
     collect_warn,
     config,
+    discover,
     export,
     match,
     public_files,
@@ -37,21 +37,22 @@ from src import (
 )
 from src.airtable import AirtableClient, AirtableError, Candidate, Entry, InvalidRecordError
 from src.collect_edgar import Filing
-from src.collect_gdelt import Article, name_words
-from src.collect_warn import Notice
+from src.collect_warn import SOURCE_NOTES, Notice, is_known_block
+from src.common import name_words
 from src.headcount import read_headcount
 from src.public_files import CLEANUP, EXPORT, PIPELINE
 
 SEEN_PATH = airtable.REPO / config.SEEN_CSV
 LOGS_PATH = airtable.REPO / config.RUN_LOGS
 MAX_NOTICES_LISTED = 20
-MAX_NEWS_LINKS = 3
+# How much text a second source may add to a record that waits for review.
+MAX_ADDED_NOTES = 1_500
 FAILURE = re.compile(r"([A-Za-z]+)(?: \(HTTP ([0-9]{3})\))?(?=:|$)")
 
 
 @dataclass
 class Lead:
-    """One company's layoff in one month, from an official source."""
+    """One company's layoff in one month, from an official source or an announcement."""
 
     company: str
     layoff_date: date
@@ -62,9 +63,12 @@ class Lead:
     is_filing_date: bool = False
     # Lines for the reviewer.
     notes: list[str] = field(default_factory=list)
-    in_ai_news: bool = False
-    # Another official source for the same company and month is big enough.
+    # Found by the discovery search, on its own or as well as in an official source.
+    is_announced: bool = False
+    # Another source for the same layoff is big enough.
     other_in_scope: bool = False
+    # Candidate IDs of announcements that were folded into this lead.
+    other_ids: list[str] = field(default_factory=list)
 
     @property
     def candidate_id(self) -> str:
@@ -73,6 +77,10 @@ class Lead:
     @property
     def event(self) -> match.LayoffEvent:
         return match.LayoffEvent(self.company, self.layoff_date, self.is_filing_date)
+
+    @property
+    def is_from_discovery(self) -> bool:
+        return self.layoff_source in (discover.COMPANY_STATEMENT, discover.NEWS)
 
     @property
     def is_in_scope(self) -> bool:
@@ -155,6 +163,8 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
         f"Layoff source verified by provenance: {first.state} WARN file, from the official "
         f"page {first.source_url}, fetched {first.fetched_on}, SHA-256 {first.file_sha256}."
     ]
+    if first.state in SOURCE_NOTES:
+        notes.append(SOURCE_NOTES[first.state])
     if len(chosen) > 1:
         notes.append(
             f"CHECK: Employees Cut adds up {len(chosen)} notices from this state, and Layoff "
@@ -223,6 +233,18 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
     return leads
 
 
+def also_reported(source: str) -> str:
+    """Return the start of the note that names a second source for a layoff."""
+    return f"CHECK: probably the same layoff, also reported here: {source}, dated"
+
+
+def second_source(lead: Lead) -> str:
+    size = f"{lead.employees} employees" if lead.employees else "no headcount"
+    if lead.workforce_fraction:
+        size += f", {lead.workforce_fraction:.1%} of the workforce"
+    return f"{also_reported(lead.layoff_source)} {lead.layoff_date}, {size}: {lead.layoff_url}"
+
+
 def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
     """Return one lead for each Candidate ID. The first one wins, and mentions the others."""
     merged: dict[str, Lead] = {}
@@ -234,44 +256,63 @@ def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
             continue
         if first is not lead:
             first.other_in_scope |= lead.is_in_scope
-            size = f"{lead.employees} employees" if lead.employees else "no headcount"
-            first.notes.append(
-                f"CHECK: also in a {lead.layoff_source} dated {lead.layoff_date}, "
-                f"{size}: {lead.layoff_url}"
-            )
+            first.notes.append(second_source(lead))
     return merged
 
 
-def note_possible_duplicates(leads: dict[str, Lead], seen: Iterable[str]) -> None:
-    """Flag a company also seen in a nearby month. An 8-K often comes months before a notice."""
-    known = {*seen, *leads}
-    for lead in leads.values():
-        month = lead.layoff_date.year * 12 + lead.layoff_date.month - 1
-        for offset in range(-config.DUPLICATE_MONTHS, config.DUPLICATE_MONTHS + 1):
-            nearby = date((month + offset) // 12, (month + offset) % 12 + 1, 1)
-            if offset and airtable.candidate_id(lead.company, nearby) in known:
+def nearby_ids(lead: Lead) -> list[tuple[date, str]]:
+    """Return the IDs this company has in the months around the layoff, the nearest first.
+
+    An announcement often comes months before the date in a WARN notice.
+    """
+    month = lead.layoff_date.year * 12 + lead.layoff_date.month - 1
+    offsets = [
+        sign * distance for distance in range(1, config.DUPLICATE_MONTHS + 1) for sign in (-1, 1)
+    ]
+    days = [date((month + offset) // 12, (month + offset) % 12 + 1, 1) for offset in offsets]
+    return [(day, airtable.candidate_id(lead.company, day)) for day in days]
+
+
+def fold_discoveries(
+    official: dict[str, Lead], discoveries: Iterable[Lead], seen: Iterable[str]
+) -> list[Lead]:
+    """Combine each announcement with an official source for the same layoff.
+
+    The SEC filing or WARN notice stays the main source. One that was handled in an earlier run
+    is left alone, because folding a new announcement into it would lose the announcement.
+    """
+    known = set(seen)
+    separate: list[Lead] = []
+    for lead in discoveries:
+        ids = [lead.candidate_id, *(identifier for _, identifier in nearby_ids(lead))]
+        match_id = next((i for i in ids if i in official and i not in known), None)
+        if match_id is None:
+            separate.append(lead)
+            continue
+        main = official[match_id]
+        main.is_announced = True
+        main.other_in_scope |= lead.is_in_scope
+        main.notes.append(second_source(lead))
+        main.other_ids.append(lead.candidate_id)
+    return [*official.values(), *separate]
+
+
+def note_possible_duplicates(leads: Iterable[Lead], seen: Iterable[str]) -> None:
+    """Flag a company that was also seen in a nearby month."""
+    leads = list(leads)
+    known = {*seen, *(lead.candidate_id for lead in leads)}
+    for lead in leads:
+        for day, identifier in sorted(nearby_ids(lead)):
+            if identifier in known and identifier not in lead.other_ids:
                 lead.notes.append(
-                    f"CHECK: possible duplicate. This company was also seen for {nearby:%Y-%m}."
+                    f"CHECK: possible duplicate. This company was also seen for {day:%Y-%m}."
                 )
 
 
-def add_news(leads: Iterable[Lead], articles: Iterable[Article]) -> None:
-    """Add news links for the reviewer. News is never a source, and never sets a field."""
-    by_name: defaultdict[tuple[str, ...], list[Article]] = defaultdict(list)
-    for article in articles:
-        by_name[name_words(article.company)].append(article)
-    for lead in leads:
-        found = by_name[name_words(lead.company)]
-        lead.in_ai_news = any(collect_gdelt.LAYOFF in article.kinds for article in found)
-        lead.notes += [
-            f"Unverified news lead: {article.url}" for article in found[:MAX_NEWS_LINKS]
-        ]
-
-
 def priority(lead: Lead) -> tuple[bool, bool, int, str]:
-    """Order leads for the search: in AI layoff news, then unknown headcount, then the largest."""
+    """Order leads for the search: just announced, then unknown headcount, then the largest."""
     return (
-        not lead.in_ai_news,
+        not lead.is_announced,
         lead.employees is not None,
         -(lead.employees or 0),
         lead.candidate_id,
@@ -281,8 +322,8 @@ def priority(lead: Lead) -> tuple[bool, bool, int, str]:
 # --- Collecting ---
 
 
-def collect_leads(today: date, now: datetime, report: Report) -> dict[str, Lead]:
-    """Read every source. One that fails is recorded, and the others are kept."""
+def collect_leads(today: date, report: Report) -> dict[str, Lead]:
+    """Read every official source. One that fails is recorded, and the others are kept."""
     leads: list[Lead] = []
     for name, collect in (("edgar", _collect_edgar), ("warn", _collect_warn)):
         try:
@@ -290,12 +331,7 @@ def collect_leads(today: date, now: datetime, report: Report) -> dict[str, Lead]
         except Exception as error:  # Any error, even a bug, must not lose the other source.
             report.error(f"{name}_failed: {collect_edgar.failure_kind(error)}")
             report.detail(f"{name}: {error}")
-    merged = merge_leads(leads, report)
-    try:
-        add_news(merged.values(), _collect_gdelt(merged.values(), now, report))
-    except Exception as error:  # GDELT is a bonus, so nothing about it is an error.
-        report.warnings.append(f"gdelt_failed: {type(error).__name__}")
-    return merged
+    return merge_leads(leads, report)
 
 
 def _collect_edgar(today: date, report: Report) -> list[Lead]:
@@ -320,7 +356,10 @@ def _collect_warn(today: date, report: Report) -> list[Lead]:
     report.counts["warn_skipped"] = len(found.rejections)
     report.counts["warn_gaps"] = len(found.gaps)
     for failure in found.failures:
-        report.error(f"warn_failed: {failure.state} {failure.kind}")
+        if is_known_block(failure):
+            report.warnings.append(f"warn_blocked: {failure.state}")
+        else:
+            report.error(f"warn_failed: {failure.state} {failure.kind}")
         report.detail(f"{failure.state}: {failure.reason}")
     if found.gaps:
         report.warnings.append("warn_gaps")
@@ -329,17 +368,44 @@ def _collect_warn(today: date, report: Report) -> list[Lead]:
     return warn_leads(found.notices)
 
 
-def _collect_gdelt(leads: Iterable[Lead], now: datetime, report: Report) -> list[Article]:
-    start = now - timedelta(days=config.GDELT_LOOKBACK_DAYS)
-    found = collect_gdelt.collect(start, now, [lead.company for lead in leads])
-    report.counts["gdelt_articles"] = len(found.articles)
-    report.counts["gdelt_requests"] = found.request_count
-    report.counts["gdelt_warnings"] = len(found.warnings) + len(found.gaps)
-    if found.warnings or found.gaps:
-        report.warnings.append("gdelt_incomplete")
-    for warning in found.warnings:
-        report.detail(f"GDELT {warning.query}: {warning.reason}")
-    return found.articles
+def discover_leads(matcher: match.Matcher, today: date, report: Report) -> list[Lead]:
+    """Look for newly announced layoffs. A failure here must not lose the official sources."""
+    try:
+        found = discover.discover(matcher, today)
+    except Exception as error:
+        report.error("discovery_crashed", error)
+        return []
+    add_usage(report, found)
+    report.counts.update(found.counts)
+    report.reasons.update(found.reasons)
+    report.warnings += found.warnings
+    for text in found.details:
+        report.detail(text)
+    if found.failure:
+        report.error(f"discovery_failed: {_failure_type(found.failure)}")
+        report.detail(f"discovery: {found.failure}")
+    leads = [
+        Lead(
+            company=item.company,
+            layoff_date=item.announced_on,
+            layoff_url=item.url,
+            layoff_source=item.source,
+            employees=item.employees,
+            workforce_fraction=item.workforce_fraction,
+            notes=list(item.notes),
+            is_announced=True,
+        )
+        for item in found.found
+    ]
+    return list(merge_leads(leads, report).values())
+
+
+def add_usage(report: Report, used: match.MatchResult | discover.DiscoveryResult) -> None:
+    """Add to the run's totals. Discovery and the statement searches share one budget."""
+    report.values["searches"] += used.searches
+    report.values["input_tokens"] += used.input_tokens
+    report.values["output_tokens"] += used.output_tokens
+    report.values["dollars"] = f"{Decimal(report.values['dollars']) + used.dollars:.4f}"
 
 
 # --- The seen list ---
@@ -362,30 +428,39 @@ def write_seen(path: Path, seen: dict[str, str]) -> None:
 # --- The pipeline ---
 
 
-def search(leads: list[Lead], report: Report) -> match.MatchResult:
-    """Look for a statement for each lead, in order, within the caps in config.py."""
-    if not leads:
-        return match.MatchResult()
+def sign_in(report: Report) -> match.Matcher | None:
+    """Return the client for every Claude request of the run."""
     try:
         # GitHub's token lasts about 5 minutes, so it is fetched just before it is used.
         if "ANTHROPIC_IDENTITY_TOKEN_FILE" in os.environ:
             match.refresh_identity_token()
-        found = match.Matcher().match(lead.event for lead in leads)
+        return match.Matcher()
     except Exception as error:
         report.error("claude_failed", error)
-        report.counts["waiting"] = len(leads)
+        return None
+
+
+def search(
+    matcher: match.Matcher | None, leads: list[Lead], report: Report
+) -> match.MatchResult:
+    """Look for a statement for each lead, in order, within the caps in config.py."""
+    if not leads:
         return match.MatchResult()
-    report.values |= {
-        "searches": found.searches,
-        "input_tokens": found.input_tokens,
-        "output_tokens": found.output_tokens,
-        "dollars": f"{found.dollars:.4f}",
-    }
+    if matcher is None:
+        report.counts["waiting"] += len(leads)
+        return match.MatchResult()
+    try:
+        found = matcher.match(lead.event for lead in leads)
+    except Exception as error:
+        report.error("claude_failed", error)
+        report.counts["waiting"] += len(leads)
+        return match.MatchResult()
+    add_usage(report, found)
     report.counts["statements_found"] = len(found.statements)
     report.counts["no_statement"] = len(found.not_found)
     report.counts["invalid_answers"] = len(found.rejections)
     report.counts["claude_failures"] = len(found.failures)
-    report.counts["waiting"] = len(found.not_searched)
+    report.counts["waiting"] += len(found.not_searched)
     for problem in found.rejections:
         report.reasons[f"invalid answer: {problem.reason}"] += 1
         report.detail(f"invalid answer for {problem.event.company}: {problem.reason}")
@@ -453,20 +528,97 @@ def to_candidate(
     return Candidate(entry, statement.confidence, notes[: airtable.MAX_NOTES_LENGTH])
 
 
-def submit(
-    candidates: list[Candidate],
-    credentials: airtable.Credentials | None,
-    today: date,
+def merge_into_pending(
+    leads: list[Lead],
+    new: list[Lead],
+    seen: Iterable[str],
+    client: AirtableClient,
     report: Report,
+) -> tuple[set[str], set[str]]:
+    """Add a second source to records that still wait for review, instead of making new ones.
+
+    Returns the IDs of the new leads that were merged, and of those that must wait because
+    Airtable could not be read or changed. Any other lead goes on as a separate layoff, with a
+    note, so that a real second layoff is never dropped.
+    """
+    known = set(seen)
+    is_new = {lead.candidate_id for lead in new}
+    wanted: list[tuple[Lead, list[str]]] = []
+    asked: set[str] = set()
+    for lead in [*new, *sorted((x for x in leads if x.candidate_id in known), key=priority)]:
+        ids = [lead.candidate_id, *(identifier for _, identifier in nearby_ids(lead))]
+        # A lead that was seen before can only be a new source for its own record.
+        ids = [i for i in (ids if lead.candidate_id in is_new else ids[:1]) if i in known]
+        if ids and len(asked | set(ids)) <= config.AIRTABLE_MAX_LOOKUPS:
+            wanted.append((lead, ids))
+            asked |= set(ids)
+    if not wanted:
+        return set(), set()
+    merged: set[str] = set()
+    notes: dict[str, str] = {}
+    try:
+        pending = airtable.read_pending(asked, client)
+        for lead, ids in wanted:
+            records = [pending[i] for i in ids if i in pending]
+            was_new = lead.candidate_id in is_new
+            record = next((r for r in records if _is_other_source(lead, r, was_new)), None)
+            if record is None:
+                continue
+            text = notes.get(record.record_id, record.notes)
+            # It is already there if the last run changed Airtable but then failed.
+            if airtable.clean_notes(second_source(lead)) not in text:
+                added = "\n".join([second_source(lead), *lead.notes])[:MAX_ADDED_NOTES]
+                text = f"{text}\n{airtable.clean_notes(added)}".strip()
+                too_long = len(text) > airtable.MAX_MERGED_NOTES_LENGTH
+                is_full = record.record_id not in notes and len(notes) >= config.AIRTABLE_BATCH_SIZE
+                if too_long or is_full:
+                    continue
+                notes[record.record_id] = text
+            if was_new:
+                merged.add(lead.candidate_id)
+        if notes:
+            client.update_notes(notes)
+    except AirtableError as error:
+        report.error("airtable_failed", error)
+        report.reasons[f"airtable: {error}"] += 1
+        waiting = {lead.candidate_id for lead, _ in wanted} & is_new
+        report.counts["waiting"] += len(waiting)
+        return set(), waiting
+    report.counts["merged_into_pending"] = len(merged)
+    report.counts["pending_notes_added"] = len(notes)
+    return merged, set()
+
+
+def _is_other_source(lead: Lead, record: airtable.PendingRecord, is_new: bool) -> bool:
+    """Tell whether a lead adds something to a record of the same company.
+
+    Two WARN notices or two 8-Ks in different months are kept apart: they can be two layoffs.
+    """
+    if is_new and lead.is_from_discovery:
+        return True
+    if lead.layoff_source == record.layoff_source:
+        return False
+    if is_new:
+        return True
+    # Seen before. Each kind of source is added once, and news adds nothing to a statement.
+    is_weaker = (lead.layoff_source, record.layoff_source) == (
+        discover.NEWS,
+        discover.COMPANY_STATEMENT,
+    )
+    return also_reported(lead.layoff_source) not in record.notes and not is_weaker
+
+
+def submit(
+    candidates: list[Candidate], client: AirtableClient | None, today: date, report: Report
 ) -> list[str]:
     """Create the candidates in Airtable. Return the IDs that it now holds.
 
-    Without credentials, as in a dry run, the entry rules are checked and nothing is sent.
+    Without a client, as in a dry run, the entry rules are checked and nothing is sent.
     """
     report.counts["candidates"] = len(candidates)
     if not candidates:
         return []
-    if credentials is None:
+    if client is None:
         for candidate in candidates:
             try:
                 fields = airtable.to_fields(candidate, today)
@@ -478,7 +630,6 @@ def submit(
                     for line in str(value).splitlines():
                         report.detail(f"{name}: {line}")
         return []
-    client = AirtableClient(credentials, config.AIRTABLE_MAX_REQUESTS_CREATE)
     try:
         result = airtable.create_candidates(candidates, client, today)
     except AirtableError as error:
@@ -486,8 +637,6 @@ def submit(
         # Airtable's errors are safe to show, and say what to fix.
         report.reasons[f"airtable: {error}"] += 1
         return []
-    finally:
-        report.values["airtable_calls"] = client.request_count
     report.counts["created"] = len(result.created)
     report.counts["already_in_airtable"] = len(result.already_present)
     for rejection in result.rejections:
@@ -504,33 +653,57 @@ def _refuse(reason: str, report: Report) -> None:
 
 def run_pipeline(report: Report, dry_run: bool = False, seen_path: Path = SEEN_PATH) -> None:
     """Find new candidates. A dry run makes no Airtable calls and changes no files."""
-    now = report.started
-    today = now.date()
-    # Both are checked first, before anything is spent.
+    today = report.started.date()
+    # All of these are checked first, before anything is spent.
+    client: AirtableClient | None = None
     try:
-        credentials = None if dry_run else airtable.read_credentials()
+        if not dry_run:
+            cap = config.AIRTABLE_MAX_REQUESTS_PIPELINE
+            client = AirtableClient(airtable.read_credentials(), cap)
         seen = read_seen(seen_path)
         match.check_credentials()
     except (AirtableError, match.MatchError, OSError, ValueError) as error:
         report.error("setup_failed", error)
         report.reasons[f"setup: {_setup_problem(error)}"] += 1
         return
-    leads = collect_leads(today, now, report)
-    new = choose_new(leads, seen, report)
-    found = search(new, report)
-    by_event = {lead.event: lead for lead in new}
-    # The caps already allow fewer companies than this.
-    statements = found.statements[: config.MAX_CANDIDATES_PER_RUN]
-    candidates, refused = check_statements(statements, by_event, report)
-    done = submit(candidates, credentials, today, report)
-    # Anything else, such as a failed request, is tried again in the next run.
-    settled = [*found.not_found, *(problem.event for problem in found.rejections), *refused]
-    done += [by_event[event].candidate_id for event in settled]
+    try:
+        done = find_candidates(client, seen, today, report)
+    finally:
+        report.values["airtable_calls"] = client.request_count if client else 0
     if done and not dry_run:
         try:
             write_seen(seen_path, seen | dict.fromkeys(done, today.isoformat()))
         except OSError as error:
             report.error("seen_not_written", error)
+
+
+def find_candidates(
+    client: AirtableClient | None, seen: dict[str, str], today: date, report: Report
+) -> list[str]:
+    """Run every step. Return the IDs of the layoffs that need no more work."""
+    official = collect_leads(today, report)
+    matcher = sign_in(report)
+    announced = discover_leads(matcher, today, report) if matcher else []
+    leads = fold_discoveries(official, announced, seen)
+    new = choose_new(leads, seen, report)
+    merged: set[str] = set()
+    if client:
+        in_scope = [lead for lead in leads if lead.is_in_scope]
+        merged, held = merge_into_pending(in_scope, new, seen, client, report)
+        new = [lead for lead in new if lead.candidate_id not in merged | held]
+    note_possible_duplicates(new, seen)
+    found = search(matcher, new, report)
+    by_event = {lead.event: lead for lead in new}
+    # The caps already allow fewer companies than this.
+    statements = found.statements[: config.MAX_CANDIDATES_PER_RUN]
+    candidates, refused = check_statements(statements, by_event, report)
+    done = {*merged, *submit(candidates, client, today, report)}
+    # Anything else, such as a failed request, is tried again in the next run.
+    settled = [*found.not_found, *(problem.event for problem in found.rejections), *refused]
+    done |= {by_event[event].candidate_id for event in settled}
+    # An announcement that was folded into a layoff is finished when that layoff is.
+    others = [other for lead in leads if lead.candidate_id in done for other in lead.other_ids]
+    return sorted((done | set(others)) - seen.keys())
 
 
 def _setup_problem(error: Exception) -> str:
@@ -539,16 +712,15 @@ def _setup_problem(error: Exception) -> str:
     return str(error) if isinstance(error, safe) else type(error).__name__
 
 
-def choose_new(leads: dict[str, Lead], seen: dict[str, str], report: Report) -> list[Lead]:
+def choose_new(leads: list[Lead], seen: dict[str, str], report: Report) -> list[Lead]:
     """Return the leads to search for: in scope and not seen before, the most important first."""
-    in_scope = {key: lead for key, lead in leads.items() if lead.is_in_scope}
-    new = {key: lead for key, lead in in_scope.items() if key not in seen}
-    note_possible_duplicates(new, seen)
+    in_scope = [lead for lead in leads if lead.is_in_scope]
+    new = [lead for lead in in_scope if lead.candidate_id not in seen]
     report.counts["layoffs"] = len(leads)
     report.counts["too_small"] = len(leads) - len(in_scope)
     report.counts["already_seen"] = len(in_scope) - len(new)
     report.counts["new_layoffs"] = len(new)
-    return sorted(new.values(), key=priority)
+    return sorted(new, key=priority)
 
 
 # --- The other jobs ---

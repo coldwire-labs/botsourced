@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 
 from src import config
 from src.collect_edgar import clean_line
-from src.collect_gdelt import LEGAL_SUFFIXES, InvalidArticleError, parse_url
+from src.common import LEGAL_SUFFIXES, InvalidUrlError, on_domain, parse_url
 from src.match import Statement
 
 HTTPS_PORT = 443
@@ -144,9 +144,9 @@ def check_page_url(url: str) -> str:
     """Return the hostname of an https URL that is allowed to be fetched."""
     try:
         _, host = parse_url(url)
-    except InvalidArticleError as error:
+    except InvalidUrlError as error:
         raise RefusedError(str(error)) from error
-    if any(host == d or host.endswith(f".{d}") for d in config.MATCH_BLOCKED_DOMAINS):
+    if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise RefusedError("URL is social media")
     return host
 

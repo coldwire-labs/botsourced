@@ -1,6 +1,7 @@
 """Airtable client: creates Pending candidates, reads reviewed records, and cleans up weekly.
 
-The code never sets a record to Approved. Only a person does.
+The code never sets a record to Approved. Only a person does. The one field it ever changes in
+an existing record is Reviewer Notes, and only while the record is Pending.
 
 Records read back are checked again, because a reviewer may have edited them.
 
@@ -29,7 +30,7 @@ from urllib.parse import urlencode
 
 from src import config
 from src.collect_edgar import NoRedirects, clean_line
-from src.collect_gdelt import name_words, parse_url
+from src.common import name_words, on_domain, parse_url
 from src.match import MAX_NAME_LENGTH, MAX_SPEAKER_LENGTH, check_date, check_quote, check_text
 
 PENDING = "Pending"
@@ -37,6 +38,8 @@ APPROVED = "Approved"
 REJECTED = "Rejected"
 
 MAX_NOTES_LENGTH = 5_000
+# Notes added later may go past the first limit, but not without end.
+MAX_MERGED_NOTES_LENGTH = 20_000
 MAX_EMPLOYEES = 5_000_000
 READ_CHUNK_BYTES = 65_536
 MAX_ERROR_BYTES = 10_000
@@ -142,6 +145,17 @@ class Rejection:
 
     source: str
     reason: str
+
+
+@dataclass(frozen=True)
+class PendingRecord:
+    """What is needed to add a second source to a record that waits for review."""
+
+    record_id: str
+    candidate_id: str
+    layoff_source: str
+    layoff_url: str
+    notes: str
 
 
 @dataclass
@@ -256,6 +270,19 @@ class AirtableClient:
         found = Counter(str(fields.get(config.FIELD_CANDIDATE_ID)) for fields in created)
         if found != Counter(fields[config.FIELD_CANDIDATE_ID] for fields in batch):
             raise AirtableError("create records: the answer doesn't match what was sent")
+
+    def update_notes(self, notes: dict[str, str]) -> None:
+        """Replace the Reviewer Notes of up to 10 records, by record ID. Changes nothing else."""
+        _check_batch(list(notes))
+        if not all(RECORD_ID.fullmatch(record_id) for record_id in notes):
+            raise AirtableError("update records: a record ID is invalid")
+        rows = [{"id": key, "fields": {config.FIELD_NOTES: text}} for key, text in notes.items()]
+        # PATCH leaves every field that isn't named alone. PUT would clear them.
+        body = {"records": rows, "typecast": False}
+        answer = self._call("update records", "PATCH", "", body)
+        updated = {_parse_record(raw).record_id for raw in _records(answer, "update records")}
+        if updated != set(notes):
+            raise AirtableError("update records: the answer doesn't match what was sent")
 
     def delete(self, record_ids: list[str]) -> None:
         """Delete up to 10 records."""
@@ -469,7 +496,7 @@ def _check_source_url(value: Any, name: str) -> None:
         _, host = parse_url(value)
     except ValueError as error:
         raise InvalidRecordError(f"{name}: {error}") from error
-    if any(host == d or host.endswith(f".{d}") for d in config.MATCH_BLOCKED_DOMAINS):
+    if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise InvalidRecordError(f"{name}: URL is social media")
 
 
@@ -497,7 +524,7 @@ def to_fields(candidate: Candidate, today: date) -> dict[str, Any]:
         type(confidence) not in (int, float) or not 0 <= confidence <= 1
     ):
         raise InvalidRecordError("confidence is not a number from 0 to 1")
-    notes = "\n".join(clean_line(line) for line in candidate.reviewer_notes.splitlines()).strip()
+    notes = clean_notes(candidate.reviewer_notes)
     if len(notes) > MAX_NOTES_LENGTH:
         raise InvalidRecordError("reviewer notes are too long")
     fraction = entry.workforce_fraction
@@ -630,6 +657,34 @@ def _find_existing(candidate_ids: Iterable[str], client: AirtableClient) -> set[
     records = client.list_records([config.FIELD_CANDIDATE_ID], formula)
     # Compared here as well, so the result doesn't rest on how Airtable compares text.
     return wanted & {str(record.fields.get(config.FIELD_CANDIDATE_ID)) for record in records}
+
+
+def read_pending(candidate_ids: Iterable[str], client: AirtableClient) -> dict[str, PendingRecord]:
+    """Return the records with these Candidate IDs that still wait for review."""
+    wanted = set(candidate_ids)
+    if not wanted:
+        return {}
+    fields = (
+        config.FIELD_CANDIDATE_ID,
+        config.FIELD_STATUS,
+        config.FIELD_LAYOFF_SOURCE,
+        config.FIELD_LAYOFF_URL,
+        config.FIELD_NOTES,
+    )
+    pending: dict[str, PendingRecord] = {}
+    for record in client.list_records(fields, candidate_formula(sorted(wanted))):
+        # Checked here as well, so a reviewed record is never changed.
+        identifier = str(record.fields.get(config.FIELD_CANDIDATE_ID))
+        if identifier not in wanted or record.fields.get(config.FIELD_STATUS) != PENDING:
+            continue
+        source, url, notes = (str(record.fields.get(name) or "") for name in fields[2:])
+        found = PendingRecord(record.record_id, identifier, source, url, notes)
+        pending.setdefault(identifier, found)
+    return pending
+
+
+def clean_notes(text: str) -> str:
+    return "\n".join(clean_line(line) for line in text.splitlines()).strip()
 
 
 def read_reviewed(client: AirtableClient, today: date | None = None) -> ReviewedResult:

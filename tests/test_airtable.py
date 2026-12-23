@@ -104,6 +104,8 @@ class FakeAirtable:
         body = json.loads(request.data) if request.data else None
         if request.get_method() == "DELETE":
             kind, work = "delete", lambda: self._delete(parts.query)
+        elif request.get_method() == "PATCH":
+            kind, work = "update", lambda: self._update(body)
         elif parts.path.endswith("/listRecords"):
             kind, work = "list", lambda: self._list(body)
         else:
@@ -127,6 +129,11 @@ class FakeAirtable:
         for identifier in ids:
             del self.rows[identifier]
         return {"records": [{"id": identifier, "deleted": True} for identifier in ids]}
+
+    def _update(self, body: dict[str, Any]) -> dict[str, Any]:
+        for row in body["records"]:
+            self.rows[row["id"]]["fields"] |= row["fields"]
+        return {"records": [self.rows[row["id"]] for row in body["records"]]}
 
     def _create(self, body: dict[str, Any]) -> dict[str, Any]:
         ids = [self.add(row["fields"]) for row in body["records"]]
@@ -779,3 +786,52 @@ def test_committed_rows_without_a_valid_id_are_an_error(repo: Path, text: str) -
 def test_a_missing_committed_file_is_an_error(repo: Path) -> None:
     with pytest.raises(airtable.AirtableError, match="can't read"):
         airtable.read_committed_ids(repo)
+
+
+# --- Adding a source to a Pending record ---
+
+
+def test_the_worst_month_stays_within_the_agreed_calls() -> None:
+    """62 pipeline runs, 31 exports and 5 cleanups, each at its cap. Agreed limit: 900."""
+    worst = (
+        62 * config.AIRTABLE_MAX_REQUESTS_PIPELINE
+        + 31 * config.AIRTABLE_MAX_REQUESTS_EXPORT
+        + 5 * config.AIRTABLE_MAX_REQUESTS_CLEANUP
+    )
+    assert worst == 885 <= 900
+    # A full base still fits in one export, and in one cleanup with all its deletions.
+    pages = config.AIRTABLE_RECORD_LIMIT // config.AIRTABLE_PAGE_SIZE
+    deletions = config.AIRTABLE_MAX_DELETES_PER_CLEANUP // config.AIRTABLE_BATCH_SIZE
+    assert config.AIRTABLE_MAX_REQUESTS_EXPORT >= pages
+    assert config.AIRTABLE_MAX_REQUESTS_CLEANUP >= pages + deletions
+
+
+@pytest.mark.parametrize("broken_filter", [False, True])
+def test_only_pending_records_that_were_asked_for_are_returned(broken_filter: bool) -> None:
+    fake = FakeAirtable()
+    fake.broken_filter = broken_filter
+    for number, status in enumerate(("Pending", "Approved", "Rejected", "Pending")):
+        fake.add(small(status, number))
+    found = airtable.read_pending([f"{number:032x}" for number in range(3)], fake.client)
+    assert list(found) == [f"{0:032x}"]
+    assert airtable.read_pending([], fake.client) == {}
+    assert len(fake.requests) == 1
+
+
+def test_update_changes_only_the_notes() -> None:
+    fake = FakeAirtable()
+    key = fake.add(small("Pending", 1))
+    fake.client.update_notes({key: "new"})
+    assert fake.rows[key]["fields"] == small("Pending", 1) | {config.FIELD_NOTES: "new"}
+    (body,) = fake.sent("update")
+    assert body["records"] == [{"id": key, "fields": {config.FIELD_NOTES: "new"}}]
+
+
+def test_update_checks_ids_and_the_answer() -> None:
+    fake = FakeAirtable()
+    with pytest.raises(airtable.AirtableError, match="record ID is invalid"):
+        fake.client.update_notes({"x": "new"})
+    assert fake.requests == []
+    fake.faults = [b'{"records": []}']
+    with pytest.raises(airtable.AirtableError, match="doesn't match"):
+        fake.client.update_notes({record_id(1): "new"})

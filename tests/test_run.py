@@ -12,9 +12,9 @@ import pytest
 from src import (
     airtable,
     collect_edgar,
-    collect_gdelt,
     collect_warn,
     config,
+    discover,
     export,
     match,
     public_files,
@@ -22,7 +22,6 @@ from src import (
     verify,
 )
 from src.collect_edgar import Filing
-from src.collect_gdelt import Article
 from src.collect_warn import Notice
 from tests.test_airtable import (
     TOKEN,
@@ -38,6 +37,7 @@ LAYOFF_DAY = TODAY + timedelta(days=30)
 SHA = "f" * 64
 QUOTE = "Our people are the heart of Zanzibarium"
 CA_PAGE = "https://edd.ca.gov/warn"
+NEWS_URL = "https://news.example.com/a"
 
 
 def notice(company: str = "Acme Rockets Inc", employees: int = 120, **changes: Any) -> Notice:
@@ -62,9 +62,9 @@ def filing(
     return Filing(company, "1", TODAY, "0000000001-26-000001", "https://www.sec.gov/f.htm", excerpt)
 
 
-def article(company: str, kind: str = "layoff-ai") -> Article:
-    url = "https://news.example.com/a"
-    return Article("Title", url, "news.example.com", NOW, company, "known", (kind,))
+def announced(company: str = "Acme Rockets", **changes: Any) -> discover.Discovery:
+    base = discover.Discovery(company, TODAY, NEWS_URL, "News", 5000, None, (discover.NEWS_CHECK,))
+    return replace(base, **changes)
 
 
 def statement(event: match.LayoffEvent) -> match.Statement:
@@ -86,7 +86,7 @@ class World:
         self.logs.mkdir()
         self.edgar: Any = collect_edgar.CollectResult()
         self.warn: Any = collect_warn.CollectResult(notices=[notice()])
-        self.gdelt: Any = collect_gdelt.CollectResult()
+        self.discovery: Any = discover.DiscoveryResult()
         self.answer: Any = lambda events: match.MatchResult(
             statements=[statement(event) for event in events], searches=3, dollars=Decimal("0.04")
         )
@@ -101,6 +101,10 @@ class World:
         if isinstance(value, Exception):
             raise value
         return value
+
+    def discover(self, matcher: Any, today: date) -> discover.DiscoveryResult:
+        assert today == TODAY
+        return self.give("discovery")
 
     def find(self, events: Any) -> match.MatchResult:
         self.calls.append("match")
@@ -140,7 +144,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("AIRTABLE_BASE_ID", BASE)
     monkeypatch.setattr(collect_edgar, "collect", lambda *args: world.give("edgar"))
     monkeypatch.setattr(collect_warn, "collect", lambda *args: world.give("warn"))
-    monkeypatch.setattr(collect_gdelt, "collect", lambda *args: world.give("gdelt"))
+    monkeypatch.setattr(discover, "discover", world.discover)
 
     class FakeMatcher:
         match = staticmethod(world.find)
@@ -162,7 +166,7 @@ def go(world: World, *arguments: str) -> int:
 
 def test_creates_a_pending_candidate_then_marks_it_seen(world: World) -> None:
     assert go(world) == 0
-    assert world.calls == ["edgar", "warn", "gdelt", "match", "verify"]
+    assert world.calls == ["edgar", "warn", "discovery", "match", "verify"]
     (row,) = world.rows()
     assert row["Status"] == "Pending"
     assert row["Employees Cut"] == 120
@@ -212,7 +216,9 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
         collect_warn.StateFailure("TX", "HTTP 500 for https://frobozz.example", "HTTP 500")
     ]
     world.edgar = collect_edgar.EdgarError("HTTP 403 for https://www.sec.gov/frobozz")
-    world.gdelt = collect_gdelt.GdeltError("Frobozz")
+    world.discovery = discover.DiscoveryResult(
+        failure="BadRequestError (HTTP 400): Frobozz", details=["Frobozz"]
+    )
 
     def answer(events: list[match.LayoffEvent]) -> match.MatchResult:
         return match.MatchResult(
@@ -239,6 +245,7 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
     assert log["errors"] == [
         "edgar_failed: EdgarError",
         "warn_failed: TX HTTP 500",
+        "discovery_failed: BadRequestError HTTP 400",
         "claude_failed: BadRequestError HTTP 400",
         "verify_crashed: ValueError",
     ]
@@ -253,18 +260,35 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
 # --- Exit codes ---
 
 
-def test_gdelt_failures_are_only_warnings(world: World) -> None:
-    world.gdelt = collect_gdelt.CollectResult(
-        warnings=[collect_gdelt.QueryWarning("q", "HTTP 429")], every_query_failed=True
-    )
+def test_a_known_block_is_a_warning(world: World) -> None:
+    world.warn.failures = [collect_warn.StateFailure("CA", "HTTP 403 for x", "HTTP 403")]
     assert go(world) == 0
-    assert world.log()["warnings"] == ["gdelt_incomplete"]
+    assert world.log()["warnings"] == ["warn_blocked: CA"]
 
 
-def test_gdelt_crash_is_only_a_warning(world: World) -> None:
-    world.gdelt = RuntimeError("bug")
-    assert go(world) == 0
-    assert world.log()["warnings"] == ["gdelt_failed: RuntimeError"]
+@pytest.mark.parametrize(("state", "kind"), [("CA", "timeout"), ("NY", "provenance")])
+def test_other_state_failures_are_errors(state: str, kind: str, world: World) -> None:
+    world.warn.failures = [collect_warn.StateFailure(state, "down", kind)]
+    assert go(world) == 1
+    assert world.log()["errors"] == [f"warn_failed: {state} {kind}"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        (RuntimeError("bug"), "discovery_crashed: RuntimeError"),
+        (
+            discover.DiscoveryResult(failure="APITimeoutError: x", dollars=Decimal("0.07")),
+            "discovery_failed: APITimeoutError",
+        ),
+    ],
+)
+def test_a_discovery_failure_keeps_the_official_sources(
+    outcome: Any, error: str, world: World
+) -> None:
+    world.discovery = outcome
+    assert go(world) == 1
+    assert world.log()["errors"] == [error]
     assert len(world.rows()) == 1
 
 
@@ -404,7 +428,7 @@ def test_an_unsafe_log_is_not_written_or_shown(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(
-        run, "collect_leads", lambda day, now, report: report.warnings.append("a\nb") or {}
+        run, "collect_leads", lambda day, report: report.warnings.append("a\nb") or {}
     )
     assert go(world) == 1
     assert list(world.logs.iterdir()) == []
@@ -417,7 +441,7 @@ def test_the_identity_token_is_fetched_after_collecting(
     monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", "/nowhere")
     monkeypatch.setattr(match, "refresh_identity_token", lambda: world.calls.append("token"))
     assert go(world) == 0
-    assert world.calls == ["edgar", "warn", "gdelt", "token", "match", "verify"]
+    assert world.calls == ["edgar", "warn", "token", "discovery", "match", "verify"]
 
 
 # --- Building layoffs ---
@@ -450,14 +474,14 @@ def test_months_are_separate_layoffs_and_flagged_as_possible_duplicates() -> Non
     )
     merged = run.merge_leads(leads, report())
     assert len(merged) == 3
-    run.note_possible_duplicates(merged, [])
+    run.note_possible_duplicates(merged.values(), [])
     flagged = [lead.layoff_date for lead in leads if "possible duplicate" in lead.notes[-1]]
     assert flagged == [date(2026, 12, 9), date(2027, 1, 9)]
 
 
 def test_a_seen_layoff_in_a_nearby_month_is_flagged() -> None:
     leads = run.merge_leads(run.warn_leads([notice(layoff_date=date(2027, 1, 9))]), report())
-    run.note_possible_duplicates(leads, [lead_id("Acme Rockets", date(2026, 10, 1))])
+    run.note_possible_duplicates(leads.values(), [lead_id("Acme Rockets", date(2026, 10, 1))])
     (lead,) = leads.values()
     assert "2026-10" in lead.notes[-1]
 
@@ -489,7 +513,7 @@ def test_an_8k_and_a_notice_for_the_same_month_become_one_layoff() -> None:
     leads = [*run.edgar_leads([small], report()), *run.warn_leads([notice(layoff_date=TODAY)])]
     (lead,) = run.merge_leads(leads, report()).values()
     assert lead.layoff_source == "SEC 8-K"
-    assert "also in a WARN notice" in lead.notes[-1]
+    assert "also reported here: WARN notice" in lead.notes[-1]
     # The notice is big enough, so the layoff counts even though 2% alone would not.
     assert lead.is_in_scope
 
@@ -505,27 +529,207 @@ def test_scope(employees: int | None, fraction: float | None, expected: bool) ->
 
 def test_search_order(world: World) -> None:
     world.warn.notices = [notice("Small Co", 60), notice("Large Co", 900), notice("Tiny Co", 9)]
-    world.warn.notices.append(notice("In News Co", 55))
     world.edgar.filings = [filing("Percent Co", "It will reduce its workforce by 20%.")]
-    world.gdelt.articles = [article("In News Co"), article("Small Co", "statement-people")]
+    world.discovery.found = [announced("Announced Co", employees=150)]
     assert go(world) == 0
-    assert world.searched == ["In News Co", "Percent Co", "Large Co", "Small Co"]
+    assert world.searched == ["Announced Co", "Percent Co", "Large Co", "Small Co"]
     assert world.log()["counts"]["too_small"] == 1
-
-
-def test_news_is_only_a_link_for_the_reviewer(world: World) -> None:
-    world.gdelt.articles = [article("Acme Rockets Inc"), article("Unknown Co")]
-    assert go(world) == 0
-    (row,) = world.rows()
-    assert "Unverified news lead: https://news.example.com/a" in row["Reviewer Notes"]
-    assert row["Layoff URL"] == CA_PAGE
-    assert config.FIELD_AI_CONFIRMED not in row
 
 
 def test_a_company_without_a_usable_name_is_skipped() -> None:
     item = report()
     assert run.merge_leads(run.warn_leads([notice(",")]), item) == {}
     assert item.counts["unusable_company_names"] == 1
+
+
+def test_a_new_york_lead_says_where_its_file_comes_from() -> None:
+    (lead,) = run.warn_leads([notice(state="NY", source_url=collect_warn.NY_PAGE)])
+    assert "workbook in the NY DOL's WARN dashboard" in lead.notes[1]
+
+
+# --- Discovery leads and duplicates ---
+
+
+def test_a_discovery_becomes_a_flagged_candidate(world: World) -> None:
+    world.warn.notices = []
+    world.discovery = discover.DiscoveryResult(
+        found=[announced()], searches=4, input_tokens=75_000, dollars=Decimal("0.049")
+    )
+    world.discovery.counts["discovery_leads"] = 1
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert (row["Layoff Source"], row["Layoff URL"], row["Employees Cut"]) == (
+        "News",
+        NEWS_URL,
+        5000,
+    )
+    assert row["Status"] == "Pending"
+    assert discover.NEWS_CHECK in row["Reviewer Notes"]
+    log = world.log()
+    # Both kinds of search are in the totals.
+    assert (log["searches"], log["dollars"]) == (7, "0.0890")
+    assert log["counts"]["discovery_leads"] == 1
+
+
+def test_an_announcement_and_a_notice_in_one_run_are_one_layoff(world: World) -> None:
+    world.warn.notices = [notice(layoff_date=TODAY + timedelta(days=60))]
+    world.discovery.found = [announced()]
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert (row["Layoff Source"], row["Layoff URL"]) == ("WARN notice", CA_PAGE)
+    assert f"also reported here: News, dated {TODAY}, 5000 employees: {NEWS_URL}" in (
+        row["Reviewer Notes"]
+    )
+    assert "possible duplicate" not in row["Reviewer Notes"]
+    # Both IDs are settled, so tomorrow's search doesn't start again.
+    later = TODAY + timedelta(days=60)
+    assert world.seen_ids() == {
+        lead_id("Acme Rockets", TODAY),
+        lead_id("Acme Rockets", later),
+    }
+
+
+def test_a_new_announcement_is_not_lost_in_an_old_small_notice(world: World) -> None:
+    later = TODAY + timedelta(days=60)
+    world.warn.notices = [notice(layoff_date=later)]
+    mark_seen(world, lead_id("Acme Rockets", later))
+    world.discovery.found = [announced()]
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert (row["Layoff Source"], row["Employees Cut"]) == ("News", 5000)
+    assert "possible duplicate" in row["Reviewer Notes"]
+
+
+def mark_seen(world: World, *ids: str) -> None:
+    world.seen.write_text(public_files.format_seen(dict.fromkeys(ids, "2026-12-01")))
+
+
+def pending(world: World, day: date, status: str = "Pending", **changes: Any) -> str:
+    """Put a record for Acme Rockets in Airtable and mark it as seen."""
+    identifier = lead_id("Acme Rockets", day)
+    mark_seen(world, identifier)
+    fields = {
+        config.FIELD_STATUS: status,
+        config.FIELD_CANDIDATE_ID: identifier,
+        config.FIELD_LAYOFF_SOURCE: "News",
+        config.FIELD_LAYOFF_URL: NEWS_URL,
+        config.FIELD_NOTES: "My own note",
+    }
+    return world.airtable.add(fields | changes)
+
+
+def month(offset: int) -> date:
+    """Return a day in the month that is this many months from now."""
+    total = TODAY.year * 12 + TODAY.month - 1 + offset
+    return date(total // 12, total % 12 + 1, 1)
+
+
+def test_a_later_notice_is_added_to_the_pending_record(world: World) -> None:
+    key = pending(world, month(-2))
+    before = dict(world.airtable.rows[key]["fields"])
+    world.warn.notices = [notice(layoff_date=TODAY)]
+    assert go(world) == 0
+    assert "match" not in world.calls
+    after = world.airtable.rows[key]["fields"]
+    # Nothing but the notes may change.
+    assert {**after, config.FIELD_NOTES: ""} == {**before, config.FIELD_NOTES: ""}
+    text = after[config.FIELD_NOTES]
+    assert text.startswith("My own note\nCHECK: probably the same layoff, also reported here: WARN")
+    assert CA_PAGE in text and SHA in text
+    assert world.seen_ids() == {lead_id("Acme Rockets", d) for d in (month(-2), TODAY)}
+    log = world.log()
+    assert log["counts"]["merged_into_pending"] == log["counts"]["pending_notes_added"] == 1
+    assert log["airtable_calls"] == 2
+
+
+def test_a_filing_in_the_same_month_is_added_once(world: World) -> None:
+    key = pending(world, TODAY)
+    world.warn.notices = []
+    world.edgar.filings = [filing("Acme Rockets Inc")]
+    assert go(world) == 0
+    text = world.airtable.rows[key]["fields"][config.FIELD_NOTES]
+    assert "also reported here: SEC 8-K" in text and "f.htm" in text
+    for path in world.logs.iterdir():
+        path.unlink()
+    assert go(world) == 0
+    assert world.airtable.rows[key]["fields"][config.FIELD_NOTES] == text
+    # The second run only looked. The fake client counts both runs.
+    assert [kind for kind, *_ in world.airtable.requests] == ["list", "update", "list"]
+
+
+def test_an_announcement_seen_again_does_not_add_more_links(world: World) -> None:
+    key = pending(world, TODAY)
+    world.warn.notices = []
+    world.discovery.found = [announced(url="https://other.example.org/b")]
+    assert go(world) == 0
+    assert world.airtable.rows[key]["fields"][config.FIELD_NOTES] == "My own note"
+
+
+def test_an_announcement_across_a_month_end_is_merged(world: World) -> None:
+    key = pending(world, month(-1))
+    world.warn.notices = []
+    world.discovery.found = [announced(url="https://other.example.org/b")]
+    assert go(world) == 0
+    assert "https://other.example.org/b" in world.airtable.rows[key]["fields"][config.FIELD_NOTES]
+    assert len(world.rows()) == 1
+
+
+@pytest.mark.parametrize("status", ["Approved", "Rejected", None])
+def test_a_reviewed_or_missing_record_means_a_new_flagged_candidate(
+    status: str | None, world: World
+) -> None:
+    if status:
+        key = pending(world, month(-1), status)
+    else:
+        mark_seen(world, lead_id("Acme Rockets", month(-1)))
+    world.warn.notices = [notice(layoff_date=TODAY)]
+    assert go(world) == 0
+    assert world.searched == ["Acme Rockets Inc"]
+    assert "possible duplicate" in world.rows()[-1]["Reviewer Notes"]
+    if status:
+        assert world.airtable.rows[key]["fields"][config.FIELD_NOTES] == "My own note"
+
+
+def test_two_notices_in_different_months_stay_two_layoffs(world: World) -> None:
+    pending(world, month(-1), **{config.FIELD_LAYOFF_SOURCE: "WARN notice"})
+    world.warn.notices = [notice(layoff_date=TODAY)]
+    assert go(world) == 0
+    assert len(world.rows()) == 2
+
+
+def test_a_failed_merge_waits_and_is_not_repeated_as_a_new_record(world: World) -> None:
+    key = pending(world, month(-1))
+    world.warn.notices = [notice(layoff_date=TODAY)]
+    refusal = http_error(422, {"error": {"type": "INVALID_REQUEST"}})
+    world.airtable.faults = [None, refusal]
+    assert go(world) == 1
+    assert "match" not in world.calls
+    assert world.log()["counts"]["waiting"] == 1
+    assert world.seen_ids() == {lead_id("Acme Rockets", month(-1))}
+    # An update that worked but was reported as failed is not written twice.
+    for path in world.logs.iterdir():
+        path.unlink()
+    unclear = http_error(500)
+    world.airtable.faults = [None, ("lost", unclear), ("lost", unclear)]
+    assert go(world) == 1
+    text = world.airtable.rows[key]["fields"][config.FIELD_NOTES]
+    for path in world.logs.iterdir():
+        path.unlink()
+    assert go(world) == 0
+    assert world.airtable.rows[key]["fields"][config.FIELD_NOTES] == text
+    assert world.log()["counts"]["merged_into_pending"] == 1
+
+
+def test_the_worst_run_of_airtable_calls_fits_the_cap(world: World) -> None:
+    """The lookup and the update each need a retry, and a candidate is still created."""
+    world.airtable = FakeAirtable(config.AIRTABLE_MAX_REQUESTS_PIPELINE)
+    pending(world, month(-1))
+    world.warn.notices = [notice(layoff_date=TODAY), notice("Beta Boats", 300)]
+    failed = http_error(500)
+    world.airtable.faults = [failed, None, failed, None, None, None]
+    assert go(world) == 0
+    assert world.log()["airtable_calls"] == 6
+    assert len(world.rows()) == 2
 
 
 # --- Export and cleanup ---
