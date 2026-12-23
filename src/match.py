@@ -25,7 +25,7 @@ from anthropic.lib.credentials import WorkloadIdentityError
 
 from src import config
 from src.collect_edgar import NoRedirects, clean_line
-from src.collect_gdelt import InvalidArticleError, parse_url
+from src.common import InvalidUrlError, on_domain, parse_url
 
 MAX_NAME_LENGTH = 200
 MAX_QUOTE_LENGTH = 200
@@ -200,6 +200,17 @@ def refresh_identity_token(
 # Asking
 
 
+def search_tool(max_searches: int) -> dict[str, Any]:
+    return {
+        "type": "web_search_20260318",
+        "name": "web_search",
+        "max_uses": max_searches,
+        # Direct calls return every result's URL, which the answer is checked against.
+        "allowed_callers": ["direct"],
+        "blocked_domains": list(config.MATCH_BLOCKED_DOMAINS),
+    }
+
+
 def build_request(event: LayoffEvent) -> dict[str, Any]:
     """Return the arguments for one Messages API request."""
     question = {
@@ -212,16 +223,7 @@ def build_request(event: LayoffEvent) -> dict[str, Any]:
         "max_tokens": config.CLAUDE_MAX_TOKENS,
         "system": SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": json.dumps(question)}],
-        "tools": [
-            {
-                "type": "web_search_20260318",
-                "name": "web_search",
-                "max_uses": config.MATCH_MAX_SEARCHES_PER_COMPANY,
-                # Direct calls return every result's URL, which the answer is checked against.
-                "allowed_callers": ["direct"],
-                "blocked_domains": list(config.MATCH_BLOCKED_DOMAINS),
-            }
-        ],
+        "tools": [search_tool(config.MATCH_MAX_SEARCHES_PER_COMPANY)],
         "output_config": {
             "effort": config.CLAUDE_EFFORT,
             "format": {"type": "json_schema", "schema": SCHEMA},
@@ -316,11 +318,11 @@ def check_url(value: str | None, found: set[str]) -> str:
     """Return an https URL that the search returned and that is not social media."""
     try:
         url, host = parse_url(value)
-    except InvalidArticleError as error:
+    except InvalidUrlError as error:
         raise InvalidAnswerError(str(error)) from error
     if url not in found:
         raise InvalidAnswerError("URL is not one that the search returned")
-    if any(host == d or host.endswith(f".{d}") for d in config.MATCH_BLOCKED_DOMAINS):
+    if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise InvalidAnswerError("URL is social media")
     return url
 
@@ -384,6 +386,8 @@ class Matcher:
         )
         self._refresh_token = refresh_token
         self._refreshed = False
+        # What the whole run has spent, including the discovery search.
+        self.spent = Decimal(0)
         self._today = today or datetime.now(UTC).date()
 
     def match(self, events: Iterable[LayoffEvent]) -> MatchResult:
@@ -392,26 +396,27 @@ class Matcher:
         started = 0
         stopped = ""
         for event in events:
-            stopped = stopped or _cap_reached(started, result.dollars)
+            stopped = stopped or _cap_reached(started, self.spent + result.dollars)
             if stopped:
                 result.not_searched.append(Problem(event, stopped))
                 continue
             started += 1
             stopped = self._match_one(event, result)
+        self.spent += result.dollars
         return result
 
     def _match_one(self, event: LayoffEvent, result: MatchResult) -> str:
         """Search for one event and record it. Return a reason if the run must stop."""
         try:
-            response = self._send(build_request(event))
+            response = self.send(build_request(event))
         except (anthropic.APIConnectionError, anthropic.InternalServerError) as error:
             # The request may have run and been billed, so count all that was set aside.
             result.dollars += config.MATCH_RESERVE_DOLLARS
-            result.failures.append(Problem(event, _describe(error)))
+            result.failures.append(Problem(event, describe_error(error)))
             return ""
         except (anthropic.AnthropicError, MatchError) as error:
             # A bad request, a refused sign-in or a spend limit would fail every time.
-            result.failures.append(Problem(event, _describe(error)))
+            result.failures.append(Problem(event, describe_error(error)))
             return "an earlier request failed"
         result.dollars += cost(response.usage)
         result.searches += count_searches(response.usage)
@@ -430,7 +435,7 @@ class Matcher:
                 result.not_found.append(event)
         return ""
 
-    def _send(self, request: dict[str, Any]) -> Any:
+    def send(self, request: dict[str, Any]) -> Any:
         """Send a request. If sign-in fails, get a new identity token and retry, once a run."""
         try:
             return self._client.messages.create(**request)
@@ -450,7 +455,7 @@ def _cap_reached(started: int, spent: Decimal) -> str:
     return ""
 
 
-def _describe(error: Exception) -> str:
+def describe_error(error: Exception) -> str:
     """Return a reason for the log. Sign-in errors give no detail, in case it is secret."""
     status = getattr(error, "status_code", None)
     name = type(error).__name__ + (f" (HTTP {status})" if status else "")

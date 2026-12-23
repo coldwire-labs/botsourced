@@ -1,4 +1,4 @@
-"""Collect WARN layoff notices from state files: California, Texas, Illinois, North Carolina.
+"""Collect WARN layoff notices from the files of six states: CA, TX, IL, NC, WA and NY.
 
 Each record keeps the state's official WARN page, the fetch date and the SHA-256 of
 the exact file read, because states replace these files as they add notices.
@@ -9,6 +9,7 @@ Small notices are included: one layoff is often split into a notice for each sit
     python -m src.collect_warn 2026-12-01 2026-12-22
 """
 
+import calendar
 import csv
 import hashlib
 import http.client
@@ -58,6 +59,32 @@ NC_PAGE = (
     "workforce-warn-reports/report-workforce-warn-summary-list-{year}"
 )
 
+WA_DOMAIN = "wa.gov"
+WA_PAGE = "https://fortress.wa.gov/esd/file/WARN/Public/SearchWARN.aspx"
+# The page shows only the newest notices. If all of them are this recent, others may be hidden.
+WA_RECENT_DAYS = 7
+
+NY_DOMAIN = "dol.ny.gov"
+NY_PAGE = "https://dol.ny.gov/warn-dashboard"
+NY_WORKBOOK = "WorkerAdjustmentRetrainingNotificationWARN"
+TABLEAU_HOST = "public.tableau.com"
+TABLEAU_ROBOTS = f"https://{TABLEAU_HOST}/robots.txt"
+# The state links to its workbook but doesn't publish this address, so it may change.
+NY_FILE = f"https://{TABLEAU_HOST}/views/{NY_WORKBOOK}/WARN.csv?:embed=y&:showVizHome=n"
+# The only two addresses that may be read on that host, which is not the state's own.
+TABLEAU_URLS = (TABLEAU_ROBOTS, NY_FILE)
+NY_EMBED = re.compile(rf"(?:^|[/=\"'\s]){NY_WORKBOOK}/")
+NY_COUNT = "number of affected workers"
+ROBOTS_NAME = config.PROJECT_NAME.lower()
+
+# For the reviewer, when a file is not on the state's own site.
+SOURCE_NOTES = {
+    "NY": (
+        "New York's file comes from the workbook in the NY DOL's WARN dashboard, which is hosted "
+        f"on {TABLEAU_HOST}. This run confirmed that the dashboard still embeds it."
+    )
+}
+
 MAX_NAME_LENGTH = 200
 MAX_EMPLOYEES = 1_000_000
 # The Illinois file goes back to 1987. A smaller number read as a date is not a date.
@@ -71,7 +98,9 @@ HEADER_SEARCH_ROWS = 10
 READ_CHUNK_BYTES = 65_536
 
 US_DATE = re.compile(r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})")
-ISO_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T00:00:00(?:\.0+)?")
+ISO_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:T00:00:00(?:\.0+)?)?")
+LONG_DATE = re.compile(r"([A-Z][a-z]+) ([0-9]{1,2}), ([0-9]{4})")
+MONTHS = tuple(calendar.month_name)
 CA_COVERAGE = re.compile(r"([0-9]{1,2}/[0-9]{1,2}/)(?:20)?([0-9]{2}) to ")
 COUNT = re.compile(r"[0-9]{1,7}|[0-9]{1,3}(?:,[0-9]{3})+")
 
@@ -86,6 +115,10 @@ class WarnError(Exception):
 
 class NotFoundError(WarnError):
     """A state's site returned 404 for a URL."""
+
+
+class ProvenanceError(WarnError):
+    """A file could not be tied to the state, so it was not read."""
 
 
 class InvalidNoticeError(ValueError):
@@ -134,7 +167,7 @@ class StateFailure:
 
 @dataclass
 class CollectResult:
-    """Everything one collection run found. Any failure must make the run exit non-zero."""
+    """Everything one collection run found. A failure that is not a known block is an error."""
 
     notices: list[Notice] = field(default_factory=list)
     rejections: list[Rejection] = field(default_factory=list)
@@ -170,7 +203,11 @@ class StateFile:
 
 
 def check_url(url: str, domain: str) -> None:
-    """Allow only https URLs on the state's own domain."""
+    """Allow only https URLs on the state's own domain, and two exact ones on Tableau's."""
+    if domain == TABLEAU_HOST:
+        if url not in TABLEAU_URLS:
+            raise WarnError(f"URL is not one of the two allowed on {TABLEAU_HOST}")
+        return
     try:
         parts = urlsplit(url)
         host, port = parts.hostname or "", parts.port
@@ -214,6 +251,9 @@ class WarnClient:
         self._open_url = open_url
         self._clock = clock
         self._sleep = sleep
+
+    def pause(self, seconds: float) -> None:
+        self._sleep(seconds)
 
     def get(self, url: str, domain: str) -> bytes:
         """Return the file at a URL, retrying temporary failures."""
@@ -463,6 +503,220 @@ def find_csv_link(page: str, page_url: str) -> str:
     return found.pop()
 
 
+class _TableReader(HTMLParser):
+    """Collects the text of every table, one list of cells per row. Handles nested tables."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[list[list[str]]] = []
+        self._open: list[list[list[str]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            self._open.append([])
+            self.tables.append(self._open[-1])
+        elif not self._open:
+            return
+        elif tag == "tr":
+            self._open[-1].append([])
+        elif tag in ("td", "th") and self._open[-1]:
+            self._open[-1][-1].append("")
+        elif tag == "br":
+            self.handle_data(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table" and self._open:
+            self._open.pop()
+
+    def handle_data(self, data: str) -> None:
+        if self._open and self._open[-1] and self._open[-1][-1]:
+            self._open[-1][-1][-1] += data
+
+
+def read_html_table(page: str, columns: tuple[str, ...]) -> list[Record]:
+    """Return the rows of the page's one table that has these columns."""
+    reader = _TableReader()
+    reader.feed(page)
+    reader.close()
+    found: list[list[Record]] = []
+    for table in reader.tables:
+        rows: list[tuple[int, dict[str, Cell]]] = [
+            (number, {str(key): clean_line(cell) for key, cell in enumerate(cells)})
+            for number, cells in enumerate(table, 1)
+        ]
+        titles = [{str(cell).lower() for cell in cells.values()} for _, cells in rows]
+        if any(set(columns) <= found_titles for found_titles in titles[:HEADER_SEARCH_ROWS]):
+            found.append(find_table(rows, columns))
+    if len(found) != 1:
+        raise WarnError(f"expected one table of notices on the page, found {len(found)}")
+    return found[0]
+
+
+def load_washington(
+    client: WarnClient, start: date, end: date
+) -> tuple[list[StateFile], list[str]]:
+    """Read the first page of the state's list, which shows the newest notices first.
+
+    The state gives the date it received a notice, which stands in for the notice's own date.
+    """
+    data = client.get(WA_PAGE, WA_DOMAIN)
+    columns = ("company", "layoff start date", "# of workers", "received date")
+    table = read_html_table(data.decode("utf-8", "replace"), columns)
+    # The links to other pages are in a row of their own, with one wide cell.
+    table = [(number, row) for number, row in table if row["received date"] is not None]
+    notices = [
+        RawNotice(
+            number,
+            row["company"],
+            (row["received date"],),
+            row["layoff start date"],
+            row["# of workers"],
+            repr(row),
+        )
+        for number, row in table
+    ]
+    received: list[date] = []
+    for notice in notices:
+        try:
+            received.append(parse_date(notice.notice_dates[0]))
+        except InvalidNoticeError:
+            continue  # Reported when the notice is validated.
+    if not received:
+        raise WarnError("no row has a date received")
+    if received != sorted(received, reverse=True):
+        raise WarnError("the list is not sorted by date received, newest first")
+    gaps: list[str] = []
+    if received[-1] > end - timedelta(days=WA_RECENT_DAYS):
+        gaps.append(f"WA: the list goes back only to {received[-1]}, so notices may be missing")
+    return [StateFile(WA_PAGE, _sha256(data), notices)], gaps
+
+
+class _EmbedReader(HTMLParser):
+    """Collects tag attributes and scripts, where an embed can be. Skips text and comments."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found: list[str] = []
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.found += [value for _, value in attrs if value]
+        self._in_script = tag == "script"
+
+    def handle_endtag(self, tag: str) -> None:
+        self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.found.append(data)
+
+
+def embeds_workbook(page: str) -> bool:
+    """Tell whether the dashboard page still embeds New York's workbook."""
+    reader = _EmbedReader()
+    reader.feed(page)
+    reader.close()
+    # Scripts write a slash as \\/ and links can write it as %2F.
+    return any(NY_EMBED.search(unquote(text).replace("\\/", "/")) for text in reader.found)
+
+
+def robots_allow(text: str, url: str) -> bool:
+    """Tell whether a robots.txt lets us read a URL, by the rules of RFC 9309.
+
+    Python's own parser ignores the * and $ wildcards, so it could miss a rule against us.
+    """
+    groups: dict[str, list[tuple[str, str]]] = {}
+    names: list[str] = []
+    in_rules = False
+    for line in text.lstrip("\ufeff").splitlines():
+        key, colon, value = line.partition("#")[0].partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if not colon:
+            continue
+        if key == "user-agent":
+            if in_rules:
+                names, in_rules = [], False
+            names.append(value.lower())
+            groups.setdefault(value.lower(), [])
+        elif key in ("allow", "disallow"):
+            in_rules = True
+            for name in names:
+                groups[name].append((key, value))
+    parts = urlsplit(url)
+    path = unquote(f"{parts.path}?{parts.query}" if parts.query else parts.path)
+    matches = [
+        (len(rule), key == "allow")
+        for key, rule in groups.get(ROBOTS_NAME, groups.get("*", []))
+        if rule and _robots_match(unquote(rule), path)
+    ]
+    # The longest rule wins, and "allow" wins a tie.
+    return max(matches, default=(0, True))[1]
+
+
+def _robots_match(rule: str, path: str) -> bool:
+    end = "$" if rule.endswith("$") else ""
+    pattern = ".*".join(re.escape(part) for part in rule.removesuffix("$").split("*"))
+    return re.match(pattern + end, path) is not None
+
+
+def check_new_york_source(client: WarnClient) -> None:
+    """Confirm that the state still uses the workbook, and that its host lets us read it."""
+    try:
+        page = client.get(NY_PAGE, NY_DOMAIN).decode("utf-8", "replace")
+        if not embeds_workbook(page):
+            raise ProvenanceError("the dashboard page does not embed the expected workbook")
+        robots = client.get(TABLEAU_ROBOTS, TABLEAU_HOST).decode("utf-8", "replace")
+        if robots.lstrip("\ufeff \r\n\t").startswith("<"):
+            raise ProvenanceError("robots.txt is a web page")
+        if not robots_allow(robots, NY_FILE):
+            raise ProvenanceError("robots.txt does not allow the workbook")
+    except ProvenanceError:
+        raise
+    except Exception as error:  # If a check can't be made, it did not pass.
+        raise ProvenanceError(f"a check could not be made: {error}") from error
+
+
+def load_new_york(client: WarnClient, start: date, end: date) -> tuple[list[StateFile], list[str]]:
+    check_new_york_source(client)
+    client.pause(config.WARN_NY_PAUSE_SECONDS)
+    data = client.get(NY_FILE, TABLEAU_HOST)
+    columns = ("business legal name", "date layoff/closure starts", "date of warn notice", NY_COUNT)
+    table = find_table(_merge_count_columns(read_csv(data)), columns)
+    notices = [
+        RawNotice(
+            number,
+            row["business legal name"],
+            (row["date of warn notice"],),
+            row["date layoff/closure starts"],
+            row[NY_COUNT],
+            repr(row),
+        )
+        for number, row in table
+    ]
+    return [StateFile(NY_PAGE, _sha256(data), notices)], []
+
+
+def _merge_count_columns(
+    rows: list[tuple[int, dict[str, Cell]]],
+) -> list[tuple[int, dict[str, Cell]]]:
+    """New York's file has its count column twice. Keep one, or none where they disagree."""
+    if not rows:
+        return rows
+    titles = rows[0][1].items()
+    first, *others = [
+        key for key, cell in titles if clean_line(str(cell)).lower() == NY_COUNT
+    ] or [""]
+    merged = rows[:1]
+    for number, cells in rows[1:]:
+        if any(cells.get(key) != cells.get(first) for key in others):
+            cells = {**cells, first: None}
+        merged.append((number, cells))
+    return [
+        (number, {key: cell for key, cell in cells.items() if key not in others})
+        for number, cells in merged
+    ]
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -472,6 +726,8 @@ LOADERS = {
     "TX": load_texas,
     "IL": load_illinois,
     "NC": load_north_carolina,
+    "WA": load_washington,
+    "NY": load_new_york,
 }
 
 
@@ -479,7 +735,7 @@ LOADERS = {
 
 
 def parse_date(value: Cell) -> date:
-    """Parse a spreadsheet date number, M/D/YYYY, or the Texas API's timestamp."""
+    """Parse a spreadsheet date number, M/D/YYYY, YYYY-MM-DD or "December 1, 2026"."""
     try:
         if isinstance(value, float):
             parsed = date(1899, 12, 30) + timedelta(days=int(value))
@@ -487,6 +743,12 @@ def parse_date(value: Cell) -> date:
             parsed = date(int(match[3]), int(match[1]), int(match[2]))
         elif isinstance(value, str) and (match := ISO_DATE.fullmatch(value.strip())):
             parsed = date(int(match[1]), int(match[2]), int(match[3]))
+        elif (
+            isinstance(value, str)
+            and (match := LONG_DATE.fullmatch(value.strip()))
+            and match[1] in MONTHS
+        ):
+            parsed = date(int(match[3]), MONTHS.index(match[1]), int(match[2]))
         else:
             raise InvalidNoticeError("date is missing or not in a known format")
     except (ValueError, OverflowError) as error:
@@ -554,6 +816,15 @@ def validate(
 # Collecting
 
 
+def is_known_block(failure: StateFailure) -> bool:
+    """Tell whether a state refused us as it always does. Any other failure is news."""
+    return failure.state in config.WARN_KNOWN_BLOCKS and failure.kind == "HTTP 403"
+
+
+def _kind(error: Exception) -> str:
+    return "provenance" if isinstance(error, ProvenanceError) else failure_kind(error)
+
+
 def collect(
     start: date, end: date, client: WarnClient | None = None, today: date | None = None
 ) -> CollectResult:
@@ -563,7 +834,7 @@ def collect(
     notice_date, the earliest, can be before start.
 
     A state that fails is listed in the result's failures and the others are kept.
-    The caller must exit non-zero if there are any failures.
+    The caller must exit non-zero if any of them is not a known block.
     """
     if start > end:
         raise ValueError(f"start {start} is after end {end}")
@@ -575,7 +846,7 @@ def collect(
             found = _collect_state(state, client, start, end, today)
         except Exception as error:  # Any error, even a bug, must not lose the other states.
             reason = clean_line(f"{type(error).__name__}: {error}")[:300]
-            result.failures.append(StateFailure(state, reason, failure_kind(error)))
+            result.failures.append(StateFailure(state, reason, _kind(error)))
             continue
         result.notices.extend(found.notices)
         result.rejections.extend(found.rejections)
@@ -624,8 +895,9 @@ def main(arguments: list[str]) -> int:
     for gap in result.gaps:
         print(f"gap {gap}", file=sys.stderr)
     for failure in result.failures:
-        print(f"FAILED {failure.state}: {failure.reason}", file=sys.stderr)
-    return 1 if result.failures else 0
+        label = "BLOCKED" if is_known_block(failure) else "FAILED"
+        print(f"{label} {failure.state}: {failure.reason}", file=sys.stderr)
+    return 0 if all(map(is_known_block, result.failures)) else 1
 
 
 if __name__ == "__main__":

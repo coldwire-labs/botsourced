@@ -18,19 +18,23 @@ These caps are in `src/config.py`. Raising one needs maintainer approval and an 
 | --- | --- | --- |
 | Searches per company | 3 | `MATCH_MAX_SEARCHES_PER_COMPANY` |
 | Companies per run | 4 | `MATCH_MAX_COMPANIES_PER_RUN` |
-| Spend per run | $0.16 | `MATCH_MAX_DOLLARS_PER_RUN` |
-| Set aside before each company | $0.08 | `MATCH_RESERVE_DOLLARS` |
+| Discovery searches per run | 4 | `DISCOVERY_MAX_SEARCHES` |
+| Spend per run | $0.20 | `MATCH_MAX_DOLLARS_PER_RUN` |
+| Set aside before each company | $0.07 | `MATCH_RESERVE_DOLLARS` |
 
-A run stops before a company if the amount already spent plus the $0.08 set aside would pass $0.16. At the expected cost of about $0.04 each, that is after 3 companies; a 4th is searched only if the first three cost $0.08 or less in total. A request that times out counts as the full $0.08, because it may still have been billed.
+A run stops before a company if the amount already spent plus the $0.07 set aside would pass $0.20, so a company can start only while $0.13 or less has been spent. Discovery goes first and counts toward the total. That leaves room for about 3 companies, even if each uses all 3 searches (about $0.038). A 4th is searched only if the run has been cheap. A request that times out counts as the full $0.07, because it may still have been billed.
 
 What a 31-day month costs, at 2 runs a day (62 runs):
 
 | Case | Per run | Per month |
 | --- | --- | --- |
-| Expected, if every run searches 3 companies (about $0.04 each) | $0.12 | about $7 |
-| **Worst case, if every run reaches its ceiling** | **$0.16** | **$9.92** |
+| Discovery: 4 searches | $0.049 | about $3.04 |
+| 3 companies, about $0.028 each | $0.085 | about $5.28 |
+| **Expected total** | **$0.134** | **about $8.32** |
+| **Worst case, if every run reaches its ceiling** | **$0.20** | **$12.40** |
 
-- **The expected cost is an estimate.** It assumes about 10,000 tokens of results per search. Check it against the first real runs.
+- **Discovery** is one request per run that looks for newly announced layoffs. One of its searches is focused on tech and AI layoffs. See [Discovery search](#discovery-search).
+- **The expected cost is an estimate.** It comes from one real run in December 2026, before discovery was added: 3 companies, 7 searches, about 18,800 input tokens per search and $0.0852 in total. Check it against later runs.
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
 - **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
 
@@ -42,14 +46,16 @@ Monthly API calls, for a 31-day month:
 
 | Job | Runs | Expected | Busiest | Worst case (hard caps) | Cap per run |
 | --- | --- | --- | --- | --- | --- |
-| Create candidates, twice a day | 62 | 124 | 124 | 372 | 6 |
-| Export reviewed records, daily | 31 | 62 | 93 | 372 | 12 |
+| Pipeline, twice a day | 62 | 186 | 248 | 434 | 7 |
+| Export reviewed records, daily | 31 | 62 | 93 | 341 | 11 |
 | Cleanup, weekly | 5 | 40 | 50 | 110 | 22 |
-| **Total** | | **226** | **267** | **854** | |
+| **Total** | | **288** | **391** | **885** | |
 
-- **Expected:** every run has a candidate, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
-- **Busiest:** every run creates 4 candidates, all are approved within a day, and the cleanup keeps up.
-- **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps.
+- **Limit we set:** the worst case must stay at 900 or less. A test checks it.
+- **Pipeline calls:** one to look for `Pending` records of the same layoff, one to add notes if it finds any, and two to create candidates.
+- **Expected:** every run looks for Pending records and has a candidate, none needs a note, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
+- **Busiest:** every run also adds notes and creates 4 candidates, all are approved within a day, and the cleanup keeps up.
+- **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps. The export's cap covers a full base of 1,000 records with one retry.
 - **Not included:** extra runs by hand, and anything else that uses the workspace's API.
 - **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
 
@@ -128,7 +134,7 @@ python -m pytest
 python -m src.run pipeline --dry-run
 ```
 
-A dry run collects, searches and checks as usual, then prints the candidates it would create. It makes no Airtable calls and changes no files, so it needs no Airtable token. **It does spend Claude credit**, up to the $0.16 cap, and needs the `ant` CLI sign-in. It can take over half an hour when GDELT is refusing requests.
+A dry run collects, searches and checks as usual, then prints the candidates it would create. It makes no Airtable calls and changes no files, so it needs no Airtable token. **It does spend Claude credit**, up to the $0.20 cap, and needs the `ant` CLI sign-in.
 
 On your own computer it prints company names. In GitHub Actions it prints totals only, because that output is public.
 
@@ -142,17 +148,7 @@ This downloads the live state files and prints the notices dated in a range, as 
 python -m src.collect_warn 2026-12-01 2026-12-22
 ```
 
-Skipped rows, gaps and failed states are printed to stderr. If a state fails, the others are still printed and the command exits with code 1.
-
-### Checking the GDELT collector
-
-This searches GDELT for news in a range of dates (UTC, within the last 90 days) and prints the matches as JSON lines. It needs no account or key and writes no files. Company names after the dates are optional and are matched against headlines:
-
-```sh
-python -m src.collect_gdelt 2026-12-21 2026-12-22 "Example Company Inc"
-```
-
-It sends at most 20 requests, at least 6 seconds apart, and waits 30 then 60 seconds when GDELT refuses one, so it can take several minutes. Skipped articles, gaps, warnings and the request count are printed to stderr. A failed search is a warning: the others are still printed and the command exits with code 0. It exits with code 1 only if every search failed.
+Skipped rows, gaps and failed states are printed to stderr. If a state fails, the others are still printed and the command exits with code 1, unless the failure is California's known block.
 
 ### Dependencies
 
@@ -253,10 +249,10 @@ A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/work
 
 | Exit code 1 | Warning in the log only |
 | --- | --- |
-| EDGAR fails | Any GDELT failure |
-| Any WARN state fails | WARN date gaps, missing EDGAR days |
-| Claude sign-in, a request or a search fails | A spending cap was reached |
-| Airtable fails, or a candidate breaks the entry rules | Invalid model answer, or a page `failed` or `unreachable` |
+| EDGAR fails | California answers HTTP 403 (`warn_blocked: CA`) |
+| Any other WARN failure, including New York's source check | WARN date gaps, missing EDGAR days |
+| Claude sign-in, a request or a search fails, for discovery too | A spending cap was reached, or discovery ran out of time (`discovery_incomplete`) |
+| Airtable fails, or a candidate breaks the entry rules | Invalid model answer (`discovery_invalid_answer` for discovery), or a page `failed` or `unreachable` |
 | `data/seen.csv` is malformed, or a file can't be written | Single bad rows skipped |
 | The export refuses a record or stops | Cleanup warnings, such as 800 or more records |
 
@@ -264,13 +260,15 @@ The log gives the kind of failure for each source, never a URL or page text:
 
 | In `errors` | Meaning |
 | --- | --- |
-| `warn_failed: CA HTTP 403` | The site refused the request. HTTP 403 usually means that it blocks us |
-| `warn_failed: CA timeout` | The site was too slow. It often works in the next run |
-| `warn_failed: CA ParseError`, or another error name | The file could not be read, or the connection failed |
-| `warn_failed: CA WarnError` | The file broke one of our own checks, so its format has probably changed |
+| `warn_failed: TX HTTP 403` | The site refused the request. HTTP 403 usually means that it blocks us |
+| `warn_failed: NY provenance` | New York was skipped: its dashboard no longer embeds the workbook we read, `robots.txt` doesn't allow the file, or one of those checks could not be made |
+| `warn_failed: TX timeout` | The site was too slow. It often works in the next run |
+| `warn_failed: TX ParseError`, or another error name | The file could not be read, or the connection failed |
+| `warn_failed: TX WarnError` | The file broke one of our own checks, so its format has probably changed |
 | `edgar_failed: HTTP 403` | The same codes, for SEC EDGAR |
+| `discovery_failed: APITimeoutError`, or another error name | The discovery request failed. The other sources were still used |
 
-For the full message, run `python -m src.collect_warn` on your own computer. **Never change the User-Agent or disguise the client to get past a block.** If a state blocks us, drop the state.
+For the full message, run `python -m src.collect_warn` on your own computer. **Never change the User-Agent or disguise the client to get past a block.** If a state blocks us, drop the state. California is the one exception: it blocks GitHub's servers, so we keep asking and log a warning.
 
 A state that stays down sends an email after every run until it is fixed or removed.
 
@@ -278,12 +276,37 @@ A state that stays down sends an email after every run until it is fixed or remo
 
 Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` shows how many layoffs reached each step and `reasons` says why some stopped.
 
-- **`waiting`** is how many new layoffs were not searched, because of the caps or a failure. They are tried again until they leave the look-back window: 7 days for SEC filings, 45 for WARN notices.
-- **Search order:** companies in AI layoff headlines first, then 8-Ks that give only a percentage, then the largest headcount.
+- **`waiting`** is how many new layoffs were not searched, because of the caps or a failure. They are tried again until they leave the look-back window: 3 days for discovery, 7 for SEC filings, 45 for WARN notices.
+- **`discovery_...`** counts what became of Claude's leads: `found` in its answer, `invalid`, `refused` because the page didn't support them, `unreachable`, `unchecked`, and `leads` that passed.
+- **`merged_into_pending`** counts new layoffs that were added to a record already waiting for review.
+- **Search order:** newly announced layoffs first, then 8-Ks that give only a percentage, then the largest headcount.
 - **`edgar_no_clear_headcount`** counts 8-Ks skipped because their text has no single clear headcount or percentage.
 - **To see names,** do a dry run on your own computer.
 
-## 7. Known limits
+## 7. Coverage
+
+**The tracker does not catch every layoff.** This section says what it looks for and what it can miss.
+
+### What is collected
+
+| Source | What it covers |
+| --- | --- |
+| SEC filings | Form 8-K with Item 2.05 (costs of exit or layoffs), if the text gives one clear headcount or percentage |
+| WARN notices | Texas, Illinois, North Carolina, Washington and New York. California too, when its site doesn't block us |
+| Discovery search | Layoffs of 100 or more employees, or 5% or more of the workforce, in any state, announced in the last 3 days by the company or reported by major news |
+
+An entry also needs a human-first statement from the 12 months before the layoff. A layoff without one is not published.
+
+### What can be missed
+
+- **Small layoffs outside the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
+- **California layoffs, while its site blocks us,** unless an SEC filing or the discovery search finds them.
+- **Layoffs that the search doesn't surface.** A web search doesn't return everything, and it only looks back 3 days.
+- **Pages that block us.** If we can't read a page, we can't check it, so we don't use it. We never disguise the client.
+- **Name variants.** Sources can name one company differently, such as Google and Alphabet. We don't match these, so one layoff can appear as two candidates until a reviewer notices.
+- **Layoffs that were never announced,** or that were reported without a number.
+
+## 8. Known limits
 
 ### Schedules stop after 60 days without activity
 
@@ -301,24 +324,26 @@ It holds a hash of each company name and layoff month. Someone who guesses both 
 
 ### WARN notices
 
-The collector reads free, public files from four states:
+The collector reads free, public files from six states:
 
 | State | Official page | File read | Limits |
 | --- | --- | --- | --- |
-| California | [EDD](https://edd.ca.gov/en/jobs_and_training/Layoff_Services_WARN/) | XLSX | Restarts every July 1; earlier years are PDF only and are not read |
+| California | [EDD](https://edd.ca.gov/en/jobs_and_training/Layoff_Services_WARN/) | XLSX | Blocks GitHub's servers with HTTP 403, so it is usually missing. Restarts every July 1; earlier years are PDF only and are not read |
 | Texas | [TWC](https://www.twc.texas.gov/data-reports/warn-notice) | JSON from data.texas.gov | Can be a few days behind the TWC page |
 | Illinois | [Illinois workNet](https://www.illinoisworknet.com/LayoffRecovery/Pages/IllinoisWARNData.aspx) | XLSX export behind the page's search | The export address is undocumented and may change. Some rows list several notice dates without saying which layoff each notice covers. They are kept with `multiple_notice_dates` set to true, the earliest notice and layoff dates, and the total headcount, so check them by hand |
 | North Carolina | [Commerce](https://www.commerce.nc.gov/data-tools-reports/labor-market-data-tools/workforce-warn-reports) | CSV linked from the current year's report page | Last year's page is removed, so its notices can't be read once that happens |
+| Washington | [ESD](https://fortress.wa.gov/esd/file/WARN/Public/SearchWARN.aspx) | The web page itself | Only the newest notices, 15 in December 2026. If they are all from the last 7 days, the log has a `warn_gaps` warning. The date received stands in for the notice date |
+| New York | [Department of Labor](https://dol.ny.gov/warn-dashboard) | CSV from the dashboard's Tableau workbook | The state doesn't publish the CSV's address, so it may change. See below |
 
-- **Coverage:** layoffs in other states are found only through SEC filings and news.
-- **New York is a later addition.** Its data is a Tableau Public dashboard, and the CSV address still has to be confirmed as the one the state's [WARN dashboard](https://dol.ny.gov/warn-dashboard) uses.
+- **Coverage:** see [Coverage](#coverage) for what this finds and misses.
+- **New York's source check:** the file is on public.tableau.com, not the state's site. Before each read, the collector confirms that the state's dashboard page still embeds the `WorkerAdjustmentRetrainingNotificationWARN` workbook, and that Tableau's `robots.txt` allows the file. If not, New York is skipped with `warn_failed: NY provenance`. Those two addresses are the only ones the code may open on that host.
 - **Late notices:** states can publish a notice weeks after its date, so runs should look back several weeks.
 - **Files change:** states replace these files. Each record keeps the fetch date and the file's SHA-256, but the project doesn't keep a copy of the file.
 - **When a state fails:** its site is down, is blocking us, or has changed its format. Fix the parser, or remove the state. Never disguise the client to get past a block.
 
 ### Airtable
 
-`src/airtable.py` creates `Pending` candidates, reads `Approved` and `Rejected` records and runs the weekly cleanup. It never sets a record to `Approved`.
+`src/airtable.py` creates `Pending` candidates, adds notes to them, reads `Approved` and `Rejected` records and runs the weekly cleanup. It never sets a record to `Approved`. In an existing record it only ever changes `Reviewer Notes`, and only while the record is `Pending`.
 
 **`data/entries.csv` in git is the permanent record. Airtable is only the review queue**, because the Free plan holds 1,000 records. The weekly cleanup makes room by deleting:
 
@@ -357,13 +382,30 @@ The collector reads free, public files from four states:
 - **Editing the file by hand:** use a text editor, not a spreadsheet, which changes the format. Keep the header, UTF-8 without a BOM, LF line endings and quotes only where CSV needs them. `% of Workforce` is `12.3` for 12.3%, and `Gap (weeks)` is whole weeks, rounded down. The export checks every row and stops at the first one it would not have written the same way, which also holds back withdrawals.
 - **Leading apostrophes:** a cell that a spreadsheet could run as a formula, such as one starting with `=`, `+`, `-` or `@`, gets one `'` in front. Remove that one apostrophe to get the exact text.
 
-### GDELT news
+### Discovery search
 
-- **Bonus source:** SEC filings and WARN notices cover layoffs. GDELT adds people-first statements and layoffs linked to AI, so its failures are warnings and must not make the pipeline fail, even if every search fails.
-- **Leads only:** GDELT returns headlines, not article text. The date is when GDELT saw the article, not when it was published, and the company is matched from the headline. Check all of it against the source page.
-- **Three months of news:** statements can be up to 12 months older than a layoff, so most have to be found by the Claude search instead.
-- **Rate limits:** GDELT answers HTTP 429 and asks for one request every 5 seconds. In a test in December 2026 it also refused requests sent 40 to 75 seconds apart, so expect some searches to fail.
-- **https only:** articles with `http` links are skipped.
+`src/discover.py` sends one Claude request per run, before the statement searches. It looks for layoffs of 100 or more employees, or 5% or more of the workforce, announced in the last 3 days.
+
+- **Claude's answer is only a lead.** Code fetches the page and keeps the lead only if the company name is on it, and the number is in a sentence about job cuts. A number that is not on the page is dropped.
+- **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`.
+- **`Layoff Source` comes from the address:** a press-release wire, sec.gov, or a site named exactly after the company is `Company statement`. Everything else is `News`, including a company site with a shorter name than the company's. Correct it by hand if needed.
+- **Always check a `News` entry:** approve it only if the article credits the number to the company, a named executive or a filing. The note says so every time.
+- **Dates and numbers:** `Layoff Date` is the day of the announcement, and the number may be worldwide. Both are always flagged.
+- **Limits:** 10 layoffs and 4 minutes of page checks per run. A page that blocks us is only counted. The layoff can be found again, perhaps on another page, until it is 3 days old.
+
+### One layoff, several sources
+
+The Candidate ID uses the company and month, so an announcement and a later WARN notice get different IDs. The pipeline treats sources within 3 months of each other as probably the same layoff:
+
+| When | What happens |
+| --- | --- |
+| Both are new in the same run | The 8-K or WARN notice is the main source. The announcement goes in its `Reviewer Notes` |
+| The earlier record is still `Pending` | The new source is added to its `Reviewer Notes`. Nothing else in the record changes, and no new record is made |
+| The earlier record was reviewed, or none was made | The new one goes on as its own candidate, flagged as a possible duplicate |
+| Two WARN notices, or two 8-Ks, in different months | They stay separate and are flagged, because they can be two layoffs |
+
+- **If a note joins two layoffs that are really separate,** add the second one to Airtable by hand. The pipeline has marked it as seen.
+- **A dry run can't look in Airtable,** so it searches these layoffs as new ones.
 
 ### Source page checks
 

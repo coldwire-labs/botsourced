@@ -45,6 +45,26 @@ NC_HEADER = (
 NC_ROW = '"Wake County",12/10/2026,2/8/2027,"Pine Mills, Inc.","1,200"'
 
 
+WA_HEADER = (
+    "<tr><th>Company</th><th>Location</th><th>Layoff<br>Start Date</th><th># of Workers</th>"
+    "<th>Closure Layoff</th><th>Type of Layoff</th><th>Received Date</th><th></th></tr>"
+)
+WA_NAME = "Evergreen Kites &amp; Co"
+WA_ROW = (WA_NAME, "Fife", "2/8/2027", "108", "Closure", "Permanent", "12/10/2026")
+# The list's links to other pages are a table inside a row of the table.
+WA_PAGER = "<tr><td colspan=8><table><tr><td>1</td><td><a href=x>2</a></td></tr></table></td></tr>"
+NY_HEADER = (
+    "Business Legal Name,Date Layoff/Closure Starts,Date of WARN Notice ,Date Posted  ,"
+    "Impacted Site County,Number of Affected Workers ,Number of Affected Workers"
+)
+NY_ROW = '"Hudson Lamps, LLC",2/8/2027,12/10/2026,12/21/2026,Kings,57,57'
+NY_DASHBOARD = (
+    "<p>WARN Dashboard</p><object class='tableauViz'><param name='name' "
+    "value='WorkerAdjustmentRetrainingNotificationWARN&#47;WARN' /></object>"
+)
+ROBOTS = "User-agent: *\nCrawl-delay: 10\nDisallow: /auth/signup/\n"
+
+
 @pytest.fixture(autouse=True)
 def block_network(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*args: Any, **kwargs: Any) -> None:
@@ -106,6 +126,17 @@ def north_carolina(*rows: str) -> bytes:
     return "\r\n".join([NC_HEADER, *rows]).encode()
 
 
+def washington(*rows: tuple[str, ...]) -> bytes:
+    cells = ("".join(f"<td>{cell}</td>" for cell in (*row, "<img>")) for row in rows)
+    body = "".join(f"<tr>{row}</tr>" for row in cells)
+    table = f"<table>{WA_PAGER}{WA_HEADER}{body}{WA_PAGER}</table>"
+    return f"<html><table><tr><td>Search {table}</td></tr></table></html>".encode()
+
+
+def new_york(*rows: str) -> bytes:
+    return "\n".join([NY_HEADER, *rows]).encode("utf-8-sig")
+
+
 def states(**changes: Any) -> FakeStates:
     return FakeStates(
         {
@@ -114,6 +145,10 @@ def states(**changes: Any) -> FakeStates:
             warn.IL_FILE: changes.get("il", illinois([IL_ROW], [IL_EVENT])),
             NC_PAGE: changes.get("nc_page", NC_LINK.encode()),
             f"{NC_FILE}&x=1": changes.get("nc", north_carolina(NC_ROW)),
+            warn.WA_PAGE: changes.get("wa", washington(WA_ROW)),
+            warn.NY_PAGE: changes.get("ny_page", NY_DASHBOARD.encode()),
+            warn.TABLEAU_ROBOTS: changes.get("robots", ROBOTS.encode()),
+            warn.NY_FILE: changes.get("ny", new_york(NY_ROW)),
         }
     )
 
@@ -138,7 +173,7 @@ def with_changes(row: list[Any], **changes: Any) -> list[Any]:
 def ca_rejection(**changes: Any) -> str:
     result = collect(ca=california(CA_ROW, with_changes(CA_ROW, **changes)))
     assert result.failures == []
-    assert len(result.rejections) == 1 and len(result.notices) == 4
+    assert len(result.rejections) == 1 and len(result.notices) == 6
     assert result.rejections[0].source.startswith("CA row 4: ")
     return result.rejections[0].reason
 
@@ -162,8 +197,10 @@ def test_collects_every_field_from_every_state() -> None:
         notice("Bluebonnet Widgets", "TX", 75, warn.TX_PAGE, texas(TX_ROW)),
         notice("Prairie Gears", "IL", 90, warn.IL_PAGE, illinois([IL_ROW], [IL_EVENT])),
         notice("Pine Mills, Inc.", "NC", 1200, NC_PAGE, north_carolina(NC_ROW)),
+        notice("Evergreen Kites & Co", "WA", 108, warn.WA_PAGE, washington(WA_ROW)),
+        notice("Hudson Lamps, LLC", "NY", 57, warn.NY_PAGE, new_york(NY_ROW)),
     ]
-    assert len(fake.requests) == 5
+    assert len(fake.requests) == 9
     for request, _, timeout in fake.requests:
         assert request.get_header("User-agent") == config.WARN_USER_AGENT
         assert timeout == config.WARN_TIMEOUT_SECONDS
@@ -263,7 +300,7 @@ def test_illinois_keeps_and_flags_rows_with_several_notice_dates() -> None:
 def test_several_notice_dates_all_outside_the_range_are_ignored() -> None:
     row = [*IL_ROW[:4], "11/2/2026, 6/1/2026"]
     result = collect(il=illinois([row], [IL_EVENT]))
-    assert len(result.notices) == 3 and result.rejections == []
+    assert len(result.notices) == 5 and result.rejections == []
 
 
 def test_a_repeated_notice_date_is_not_flagged() -> None:
@@ -275,7 +312,7 @@ def test_a_repeated_notice_date_is_not_flagged() -> None:
 def test_illinois_skips_rows_that_are_not_warn_notices() -> None:
     trade = ["Trade Petition", False, "2", 5, "12/10/2026"]
     result = collect(il=illinois([IL_ROW, trade], [IL_EVENT]))
-    assert len(result.notices) == 4 and result.rejections == []
+    assert len(result.notices) == 6 and result.rejections == []
 
 
 def test_north_carolina_reads_each_year_and_reports_missing_pages() -> None:
@@ -337,7 +374,7 @@ def test_bad_rows_are_skipped_with_a_reason(changes: dict[str, Any], reason: str
 )
 def test_boundary_values_are_kept(changes: dict[str, Any]) -> None:
     result = collect(ca=california(CA_ROW, with_changes(CA_ROW, **changes)))
-    assert result.rejections == [] and len(result.notices) == 5
+    assert result.rejections == [] and len(result.notices) == 7
 
 
 def test_company_name_is_cleaned() -> None:
@@ -348,13 +385,13 @@ def test_company_name_is_cleaned() -> None:
 def test_notices_outside_the_range_are_ignored() -> None:
     rows = [with_changes(CA_ROW, notice=day) for day in (date(2026, 11, 30), date(2026, 12, 21))]
     result = collect(end=date(2026, 12, 20), ca=california(CA_ROW, *rows))
-    assert len(result.notices) == 4 and result.rejections == []
+    assert len(result.notices) == 6 and result.rejections == []
 
 
 def test_decades_of_old_notices_are_ignored() -> None:
     old = [["Old Gears", True, str(year), 5, f"1/9/{year}"] for year in range(1987, 2007)]
     result = collect(il=illinois([*old, IL_ROW], [IL_EVENT]))
-    assert result.failures == [] and result.rejections == [] and len(result.notices) == 4
+    assert result.failures == [] and result.rejections == [] and len(result.notices) == 6
 
 
 def test_mostly_bad_rows_fail_the_state() -> None:
@@ -373,7 +410,7 @@ def test_start_after_end() -> None:
 def test_temporary_errors_are_retried() -> None:
     fake = states(tx=[503, TimeoutError("slow"), texas(TX_ROW)])
     assert warn.collect(START, END, fake.client, today=END).failures == []
-    assert fake.sleeps == [2.0, 4.0]
+    assert fake.sleeps == [2.0, 4.0, config.WARN_NY_PAUSE_SECONDS]
 
 
 @pytest.mark.parametrize(
@@ -489,7 +526,7 @@ def test_exit_code_and_output(
     # The other states are still printed when one fails.
     assert warn.main(["2026-12-01", "2026-12-22"]) == 1
     output = capsys.readouterr()
-    assert len(output.out.splitlines()) == 3 and "FAILED TX" in output.err
+    assert len(output.out.splitlines()) == 5 and "FAILED TX" in output.err
 
 
 @pytest.mark.parametrize("arguments", [[], ["2026-12-01"], ["yesterday", "today"]])
@@ -514,3 +551,156 @@ def test_failure_kind_is_a_fixed_code(page: list[Any], kind: str) -> None:
     fake = states(tx=page)
     (failed,) = warn.collect(START, END, fake.client, today=END).failures
     assert (failed.state, failed.kind) == ("TX", kind)
+
+
+def test_only_a_known_block_is_not_an_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    results = [collect(ca=403), collect(ca=[503] * 3), collect(tx=403)]
+    assert [warn.is_known_block(result.failures[0]) for result in results] == [True, False, False]
+    monkeypatch.setattr(warn, "collect", lambda start, end: results.pop(0))
+    assert [warn.main(["2026-12-01", "2026-12-22"]) for _ in range(3)] == [0, 1, 1]
+    assert "BLOCKED CA" in capsys.readouterr().err
+
+
+# Washington
+
+
+def wa_row(company: str, received: str) -> tuple[str, ...]:
+    return (company, *WA_ROW[1:6], received)
+
+
+def test_washington_warns_when_every_row_is_recent() -> None:
+    recent = [wa_row(f"Kites {day}", f"12/{day}/2026") for day in (22, 20, 16)]
+    result = collect(wa=washington(*recent))
+    assert result.gaps == [
+        "WA: the list goes back only to 2026-12-16, so notices may be missing"
+    ]
+    assert collect(wa=washington(*recent, wa_row("Old Kites", "12/15/2026"))).gaps == []
+
+
+@pytest.mark.parametrize(
+    ("page", "reason"),
+    [
+        (b"<html>blocked</html>", "found 0"),
+        (washington(WA_ROW) * 2, "found 2"),
+        (washington(), "no rows"),
+        (washington(WA_ROW).replace(b"# of Workers", b"Jobs"), "found 0"),
+        (washington(WA_ROW, wa_row("New Kites", "12/11/2026")), "not sorted"),
+    ],
+)
+def test_washington_fails_when_the_page_has_changed(page: bytes, reason: str) -> None:
+    assert reason in failure(collect(wa=page))
+
+
+# New York
+
+
+def new_york_failure(**changes: Any) -> tuple[warn.StateFailure, list[str]]:
+    fake = states(**changes)
+    result = warn.collect(START, END, fake.client, today=END)
+    failure(result)
+    return result.failures[0], [request.full_url for request, _, _ in fake.requests]
+
+
+def test_new_york_is_checked_before_its_file_is_read() -> None:
+    fake = states()
+    assert warn.collect(START, END, fake.client, today=END).failures == []
+    urls = [request.full_url for request, _, _ in fake.requests]
+    assert urls[-3:] == [warn.NY_PAGE, warn.TABLEAU_ROBOTS, warn.NY_FILE]
+    assert fake.sleeps == [config.WARN_NY_PAUSE_SECONDS]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ny_page": b"<p>No dashboard today</p>"},
+        {"ny_page": 403},
+        {"ny_page": NY_DASHBOARD.replace("WARN&#47;", "WARN2&#47;").encode()},
+        # A mention in the text or in a comment is not an embed.
+        {"ny_page": f"<p>{warn.NY_WORKBOOK}/WARN</p><!-- /{warn.NY_WORKBOOK}/ -->".encode()},
+        {"robots": b"User-agent: *\nDisallow: /views/"},
+        {"robots": b"User-agent: botsourced\nDisallow: /"},
+        {"robots": b"<html>error</html>"},
+        {"robots": 404},
+        {"robots": [TimeoutError("slow")] * 3},
+    ],
+)
+def test_new_york_is_skipped_if_its_source_is_not_confirmed(changes: dict[str, Any]) -> None:
+    failed, urls = new_york_failure(**changes)
+    assert (failed.state, failed.kind) == ("NY", "provenance")
+    assert warn.NY_FILE not in urls
+
+
+def test_a_new_york_file_problem_is_not_called_provenance() -> None:
+    assert new_york_failure(ny=404)[0].kind == "HTTP 404"
+    assert new_york_failure(ny=b"<html></html>")[0].kind == "WarnError"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        NY_DASHBOARD,
+        f"<iframe src='https://public.tableau.com/views/{warn.NY_WORKBOOK}/WARN?:embed=y'>",
+        f"<tableau-viz src='https://public.tableau.com/views/{warn.NY_WORKBOOK}/WARN'>",
+        rf'<script>{{"u":"https:\/\/public.tableau.com\/views\/{warn.NY_WORKBOOK}\/WARN"}}',
+        f"<a href='/x?u=https%3A%2F%2Fpublic.tableau.com%2Fviews%2F{warn.NY_WORKBOOK}%2FWARN'>",
+    ],
+)
+def test_forms_of_embed_that_count(page: str) -> None:
+    assert warn.embeds_workbook(page)
+
+
+@pytest.mark.parametrize(
+    ("robots", "allowed"),
+    [
+        ("", True),
+        (ROBOTS, True),
+        ("User-agent: *\nDisallow:", True),
+        ("User-agent: other\nDisallow: /", True),
+        ("User-agent: *\nDisallow: /", False),
+        ("User-agent: *\nDisallow: /*.csv", False),
+        ("User-agent: *\nDisallow: /*.csv$", True),
+        ("User-agent: *\nDisallow: /views/ # all", False),
+        ("User-agent: *\nDisallow: /\nAllow: /views/", True),
+        ("User-agent: a\nUser-agent: *\nDisallow: /views", False),
+        ("User-agent: *\nDisallow: /\n\nUser-agent: Botsourced\nAllow: /", True),
+    ],
+)
+def test_robots_rules(robots: str, allowed: bool) -> None:
+    assert warn.robots_allow(robots, warn.NY_FILE) is allowed
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://public.tableau.com/",
+        f"https://public.tableau.com/views/{warn.NY_WORKBOOK}/Other.csv",
+        "https://public.tableau.com/views/Another/WARN.csv?:embed=y&:showVizHome=n",
+        f"{warn.NY_FILE}&x=1",
+        warn.NY_FILE.replace("https", "http"),
+        "https://dol.ny.gov/warn-dashboard",
+    ],
+)
+def test_nothing_else_on_the_tableau_host_may_be_read(url: str) -> None:
+    fake = states()
+    with pytest.raises(warn.WarnError, match="not one of the two"):
+        fake.client.get(url, warn.TABLEAU_HOST)
+    assert fake.requests == []
+
+
+def test_new_york_dates_and_counts() -> None:
+    rows = [
+        NY_ROW,
+        "ISO Lamps,2027-02-08,2026-12-10,,Kings,40,40",
+        '"Long Lamps","February 8, 2027","December 10, 2026",,Kings,40,40',
+        "Unclear Lamps,2/8/2027,12/10/2026,,Kings,40,41",
+        "No Lamps,2/8/2027,12/10/2026,,Kings,0,0",
+    ]
+    result = collect(ny=new_york(*rows))
+    assert [n.company for n in result.notices if n.state == "NY"] == [
+        "Hudson Lamps, LLC",
+        "ISO Lamps",
+        "Long Lamps",
+    ]
+    assert len(result.rejections) == 2

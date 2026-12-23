@@ -305,12 +305,12 @@ def test_run_stops_at_four_companies() -> None:
 
 
 def test_run_stops_before_it_could_pass_the_ceiling() -> None:
-    # Each costs $0.07. After two, $0.14 plus the $0.08 reserve would pass $0.16.
+    # Each costs $0.07. After two, $0.14 plus the $0.07 reserve would pass $0.20.
     client = FakeClient(reply(input_tokens=20_000, output_tokens=76_000))
     result = run(client, 4)
     assert result.dollars == Decimal("0.14")
     assert len(client.requests) == 2
-    assert result.not_searched[0].reason == "could pass $0.16 for the run"
+    assert result.not_searched[0].reason == "could pass $0.20 for the run"
 
 
 def test_one_oversized_request_ends_the_run() -> None:
@@ -319,15 +319,22 @@ def test_one_oversized_request_ends_the_run() -> None:
     assert len(client.requests) == 1
 
 
-def test_run_stops_after_three_companies_at_the_expected_cost() -> None:
+def test_four_companies_fit_when_each_uses_every_search() -> None:
     result = run(FakeClient(reply()), 4)
-    assert len(result.statements) == 3
-    assert result.dollars == Decimal("0.1149")
+    assert len(result.statements) == 4
+    assert result.dollars == Decimal("0.1532")
+
+
+def test_three_companies_fit_after_a_discovery_search() -> None:
+    """Discovery costs about $0.049. A company with 3 searches costs $0.0383."""
+    discovery, company = Decimal("0.049"), Decimal("0.0383")
+    assert not match._cap_reached(2, discovery + 2 * company)
+    assert match._cap_reached(3, discovery + 3 * company)
 
 
 def test_ceiling_is_allowed_exactly() -> None:
-    assert not match._cap_reached(1, Decimal("0.08"))
-    assert match._cap_reached(1, Decimal("0.0801"))
+    assert not match._cap_reached(1, Decimal("0.13"))
+    assert match._cap_reached(1, Decimal("0.1301"))
 
 
 @pytest.mark.parametrize(
@@ -336,7 +343,7 @@ def test_ceiling_is_allowed_exactly() -> None:
 def test_unknown_cost_counts_the_full_reserve(error: Exception) -> None:
     client = FakeClient(error)
     result = run(client, 4)
-    assert result.dollars == Decimal("0.16")
+    assert result.dollars == Decimal("0.14")
     assert (len(client.requests), len(result.failures), len(result.not_searched)) == (2, 2, 2)
 
 
@@ -455,8 +462,17 @@ def test_caps_have_the_approved_values() -> None:
     """Changing a cap changes what the project can spend, so it needs approval first."""
     assert config.MATCH_MAX_SEARCHES_PER_COMPANY == 3
     assert config.MATCH_MAX_COMPANIES_PER_RUN == 4
-    assert config.MATCH_MAX_DOLLARS_PER_RUN == Decimal("0.16")
-    assert config.MATCH_RESERVE_DOLLARS == Decimal("0.08")
+    assert config.MATCH_MAX_DOLLARS_PER_RUN == Decimal("0.20")
+    assert config.MATCH_RESERVE_DOLLARS == Decimal("0.07")
+    assert config.DISCOVERY_MAX_SEARCHES == 4
+
+
+def test_the_ceiling_counts_what_was_spent_before() -> None:
+    matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY)
+    matcher.spent = Decimal("0.13")
+    result = matcher.match([EVENT, EVENT])
+    assert (len(result.statements), len(result.not_searched)) == (1, 1)
+    assert matcher.spent == Decimal("0.1683")
 
 
 def test_real_sdk_signs_in_with_federation_and_recovers_from_a_used_token(

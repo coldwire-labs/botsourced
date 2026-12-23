@@ -21,20 +21,10 @@ WARN_TIMEOUT_SECONDS = 30
 WARN_DOWNLOAD_SECONDS = 120
 WARN_MAX_ATTEMPTS = 3
 WARN_BACKOFF_SECONDS = 2.0
-
-# GDELT DOC 2.0. Its docs give no rate limit, but its 429 response asks for one request every
-# 5 seconds. It can still refuse requests spaced much further apart than that.
-GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
-GDELT_USER_AGENT = SEC_USER_AGENT
-GDELT_MAX_RECORDS = 250
-GDELT_WINDOW_DAYS = 90
-GDELT_SECONDS_BETWEEN_REQUESTS = 6.0
-GDELT_MAX_REQUESTS_PER_RUN = 20
-GDELT_MAX_BYTES = 5_000_000
-GDELT_TIMEOUT_SECONDS = 30
-GDELT_DOWNLOAD_SECONDS = 60
-GDELT_MAX_ATTEMPTS = 3
-GDELT_BACKOFF_SECONDS = 30.0
+# States known to refuse us. Their HTTP 403 is a warning. We keep asking, never disguised.
+WARN_KNOWN_BLOCKS = ("CA",)
+# The Crawl-delay in the robots.txt of the site that hosts New York's file.
+WARN_NY_PAUSE_SECONDS = 10.0
 
 # Claude API. Prices are US dollars, from https://platform.claude.com/docs/en/about-claude/pricing
 CLAUDE_MODEL = "claude-haiku-5-5"
@@ -51,9 +41,26 @@ CLAUDE_LONG_PROMPT_PRICES = (Decimal("0.50"), Decimal("2.50"))
 # Spending caps. Raising any of them needs maintainer approval and an update to docs/SETUP.md.
 MATCH_MAX_SEARCHES_PER_COMPANY = 3
 MATCH_MAX_COMPANIES_PER_RUN = 4
-MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.16")
+MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.20")
 # Set aside before each company. The run stops if this would pass the ceiling above.
-MATCH_RESERVE_DOLLARS = Decimal("0.08")
+MATCH_RESERVE_DOLLARS = Decimal("0.07")
+
+# The discovery search for newly announced layoffs. One request per run, which shares the
+# ceiling above and goes first. The same rule applies to raising its cap.
+DISCOVERY_MAX_SEARCHES = 4
+DISCOVERY_TIMEOUT_SECONDS = 180
+DISCOVERY_MIN_EMPLOYEES = 100
+DISCOVERY_MAX_LAYOFFS = 10
+# A limit on checking all the pages it found.
+DISCOVERY_CHECK_SECONDS = 240.0
+# Sites where companies publish their own statements and filings.
+COMPANY_STATEMENT_DOMAINS = (
+    "accessnewswire.com",
+    "businesswire.com",
+    "globenewswire.com",
+    "prnewswire.com",
+    "sec.gov",
+)
 
 # Statements. A quote must be under 15 words.
 MATCH_MAX_QUOTE_WORDS = 14
@@ -88,10 +95,12 @@ AIRTABLE_MAX_REQUESTS_PER_SECOND = 4
 AIRTABLE_BATCH_SIZE = 10
 AIRTABLE_PAGE_SIZE = 100
 # Hard caps for each job. Every attempt counts, including retries.
-AIRTABLE_MAX_REQUESTS_CREATE = 6
-AIRTABLE_MAX_REQUESTS_EXPORT = 12
+AIRTABLE_MAX_REQUESTS_PIPELINE = 7
+AIRTABLE_MAX_REQUESTS_EXPORT = 11
 AIRTABLE_MAX_REQUESTS_CLEANUP = 22
 AIRTABLE_MAX_ATTEMPTS = 2
+# How many records one lookup of Pending records may ask for. One page, so one call.
+AIRTABLE_MAX_LOOKUPS = 100
 # Airtable refuses everything for 30 seconds after a 429.
 AIRTABLE_RATE_LIMIT_SECONDS = 31.0
 AIRTABLE_BACKOFF_SECONDS = 5.0
@@ -109,7 +118,8 @@ AIRTABLE_RECORD_WARNING = 800
 # The pipeline. How many days back each source is read. States publish notices late.
 EDGAR_LOOKBACK_DAYS = 7
 WARN_LOOKBACK_DAYS = 45
-GDELT_LOOKBACK_DAYS = 3
+# How recently a layoff found by the discovery search must have been announced.
+DISCOVERY_LOOKBACK_DAYS = 3
 # Scope: a layoff counts if it reaches either of these.
 MIN_EMPLOYEES = 50
 MIN_WORKFORCE_FRACTION = 0.05
