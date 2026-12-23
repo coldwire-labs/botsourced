@@ -32,6 +32,16 @@ python -m src.collect_warn 2026-12-01 2026-12-22
 
 Skipped rows, gaps and failed states are printed to stderr. If a state fails, the others are still printed and the command exits with code 1.
 
+### Checking the GDELT collector
+
+This searches GDELT for news in a range of dates (UTC, within the last 90 days) and prints the matches as JSON lines. It needs no account or key and writes no files. Company names after the dates are optional and are matched against headlines:
+
+```sh
+python -m src.collect_gdelt 2026-12-21 2026-12-22 "Example Company Inc"
+```
+
+It sends at most 20 requests, at least 6 seconds apart, and waits 30 then 60 seconds when GDELT refuses one, so it can take several minutes. Skipped articles, gaps, warnings and the request count are printed to stderr. A failed search is a warning: the others are still printed and the command exits with code 0. It exits with code 1 only if every search failed.
+
 ### Dependencies
 
 Direct dependencies are listed in the `.in` files. The `.txt` files are generated from them and lock every package, including indirect ones, to an exact version and hash. `--require-hashes` makes pip refuse anything that doesn't match. Don't edit the `.txt` files by hand.
@@ -70,3 +80,11 @@ The collector reads free, public files from four states:
 - **Late notices:** states can publish a notice weeks after its date, so runs should look back several weeks.
 - **Files change:** states replace these files. Each record keeps the fetch date and the file's SHA-256, but the project doesn't keep a copy of the file.
 - **When a state fails:** its site is down, is blocking us, or has changed its format. Fix the parser, or remove the state. Never disguise the client to get past a block.
+
+### GDELT news
+
+- **Bonus source:** SEC filings and WARN notices cover layoffs. GDELT adds people-first statements and layoffs linked to AI, so its failures are warnings and must not make the pipeline fail, even if every search fails.
+- **Leads only:** GDELT returns headlines, not article text. The date is when GDELT saw the article, not when it was published, and the company is matched from the headline. Check all of it against the source page.
+- **Three months of news:** statements can be up to 12 months older than a layoff, so most have to be found by the Claude search instead.
+- **Rate limits:** GDELT answers HTTP 429 and asks for one request every 5 seconds. In a test in December 2026 it also refused requests sent 40 to 75 seconds apart, so expect some searches to fail.
+- **https only:** articles with `http` links are skipped.

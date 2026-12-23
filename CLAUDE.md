@@ -39,7 +39,7 @@ Twice-daily GitHub Actions job:
 | `src/collect_edgar.py` | 8-K Item 2.05 filings from the EDGAR daily index |
 | `src/collect_warn.py` | WARN notices from state files: CA, TX, IL, NC |
 | `src/xlsx.py` | Reads cell values from untrusted XLSX files, standard library only |
-| `src/collect_gdelt.py` | Layoff news from the GDELT DOC API |
+| `src/collect_gdelt.py` | People-first statement and AI layoff news leads from the GDELT DOC API |
 | `src/match.py` | Claude API search for the human-first statement |
 | `src/verify.py` | Deterministic checks, no LLM |
 | `src/airtable.py` | Airtable client: batched creates, weekly Rejected cleanup |
@@ -59,6 +59,7 @@ Twice-daily GitHub Actions job:
 **GDELT DOC 2.0**
 - Endpoint `https://api.gdeltproject.org/api/v2/doc/doc`, `format=json`, `maxrecords` up to 250. Window is the last 3 months.
 - No published rate limit. Wait at least 5 seconds between requests.
+- GDELT is a bonus source; EDGAR and WARN cover layoffs. Its failures are returned as warnings. `run.py` logs them and carries on, even if every query failed. Run on its own, the collector exits non-zero only if every query failed.
 
 **State WARN files**
 - California, Texas, Illinois and North Carolina only. Adding a state needs maintainer approval.
@@ -126,7 +127,7 @@ Maintain `docs/SETUP.md` as the single setup and operations guide for maintainer
 
 - Python 3.12 or newer. Type hints everywhere, small functions.
 - `pytest` for tests. Every module ships with tests, and network calls are mocked in tests.
-- Fail loudly: a run that hits an error exits non-zero so GitHub emails the maintainers.
+- Fail loudly: a run that hits an error exits non-zero so GitHub emails the maintainers. The one exception is GDELT, whose failures are warnings.
 - Plain, readable code over clever code. This repo is public and contributors will read it.
 
 ## Untrusted input
