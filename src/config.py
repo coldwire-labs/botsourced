@@ -19,3 +19,17 @@ WARN_TIMEOUT_SECONDS = 30
 WARN_DOWNLOAD_SECONDS = 120
 WARN_MAX_ATTEMPTS = 3
 WARN_BACKOFF_SECONDS = 2.0
+
+# GDELT DOC 2.0. Its docs give no rate limit, but its 429 response asks for one request every
+# 5 seconds. It can still refuse requests spaced much further apart than that.
+GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+GDELT_USER_AGENT = SEC_USER_AGENT
+GDELT_MAX_RECORDS = 250
+GDELT_WINDOW_DAYS = 90
+GDELT_SECONDS_BETWEEN_REQUESTS = 6.0
+GDELT_MAX_REQUESTS_PER_RUN = 20
+GDELT_MAX_BYTES = 5_000_000
+GDELT_TIMEOUT_SECONDS = 30
+GDELT_DOWNLOAD_SECONDS = 60
+GDELT_MAX_ATTEMPTS = 3
+GDELT_BACKOFF_SECONDS = 30.0
