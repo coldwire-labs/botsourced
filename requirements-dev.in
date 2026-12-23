@@ -1,0 +1,4 @@
+-r requirements.in
+-c requirements.txt
+pip-tools==7.7.0
+pytest==9.2.0
