@@ -1,0 +1,12 @@
+{
+  "job": "cleanup",
+  "started_at": "2026-12-23T21:53:33Z",
+  "finished_at": "2026-12-23T21:53:33Z",
+  "exit_code": 0,
+  "errors": [],
+  "warnings": [],
+  "airtable_calls": 1,
+  "rejected_deleted": 0,
+  "approved_deleted": 0,
+  "record_count": 2
+}
