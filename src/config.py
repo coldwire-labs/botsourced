@@ -253,7 +253,8 @@ AIRTABLE_BATCH_SIZE = 10
 AIRTABLE_PAGE_SIZE = 100
 # Hard caps for each job. Every attempt counts, including retries.
 AIRTABLE_MAX_REQUESTS_PIPELINE = 7
-AIRTABLE_MAX_REQUESTS_EXPORT = 11
+# 500 reviewed records, or 400 with one retry. The export runs twice a day.
+AIRTABLE_MAX_REQUESTS_EXPORT = 5
 AIRTABLE_MAX_REQUESTS_CLEANUP = 22
 AIRTABLE_MAX_REQUESTS_BACKFILL = 7
 # Also reads the Seeds table and writes its results, each with a retry.

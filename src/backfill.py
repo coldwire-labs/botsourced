@@ -31,19 +31,21 @@ SEEDS = "seeds"
 MODES = (WEEKS, SEEDS)
 
 NEW_YORK = ZoneInfo("America/New_York")
-# The schedules in .github/workflows, as (job, hour, minute, weekday) in UTC. A test compares them.
+# What scheduler/schedule.mjs starts, as (job, hour, minute, weekday) in New York time. A test
+# compares them.
 SCHEDULE: tuple[tuple[str, int, int, int | None], ...] = (
-    (PIPELINE, 12, 17, None),
-    (PIPELINE, 0, 17, None),
-    (EXPORT, 17, 23, None),
-    (CLEANUP, 19, 37, 6),  # Sunday, as Python counts.
+    (PIPELINE, 4, 45, None),
+    (PIPELINE, 17, 45, None),
+    (EXPORT, 6, 45, None),
+    (EXPORT, 12, 45, None),
+    (CLEANUP, 14, 45, 6),  # Sunday, as Python counts.
 )
 CAPS = {
     PIPELINE: config.AIRTABLE_MAX_REQUESTS_PIPELINE,
     EXPORT: config.AIRTABLE_MAX_REQUESTS_EXPORT,
     CLEANUP: config.AIRTABLE_MAX_REQUESTS_CLEANUP,
 }
-# GitHub can start a scheduled run late, or make it wait for this one.
+# A scheduled run can start late, or wait for this one.
 LATE = timedelta(hours=3)
 
 # What the Seeds table can say in Result, besides a page problem.
@@ -129,10 +131,11 @@ def dollars_left(history: History) -> Decimal:
 def scheduled_calls_left(now: datetime) -> int:
     """Return the most Airtable calls that this month's remaining scheduled runs can make."""
     calls = 0
-    day = now.astimezone(UTC).date() - timedelta(days=1)
+    day = now.astimezone(NEW_YORK).date() - timedelta(days=1)
     while day <= now.date() + timedelta(days=31):
         for job, hour, minute, weekday in SCHEDULE:
-            due = datetime(day.year, day.month, day.day, hour, minute, tzinfo=UTC)
+            local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=NEW_YORK)
+            due = local.astimezone(UTC)
             is_this_month = (due.year, due.month) == (now.year, now.month)
             if is_this_month and due > now - LATE and weekday in (None, day.weekday()):
                 calls += CAPS[job]

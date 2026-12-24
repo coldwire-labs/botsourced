@@ -363,16 +363,16 @@ def test_nothing_is_written_if_a_later_page_fails(path: Path) -> None:
     assert path.read_bytes() == before
 
 
-def test_a_full_base_fits_in_the_cap_with_one_retry(path: Path) -> None:
-    rows = [approved(f"Company {n}") for n in range(config.AIRTABLE_RECORD_LIMIT)]
+def test_400_records_fit_in_the_cap_with_one_retry(path: Path) -> None:
+    rows = [approved(f"Company {n}") for n in range(400)]
     result = run(path, *rows, faults=[None, http_error(500)])
-    assert result.row_count == 1000
-    assert result.request_count == config.AIRTABLE_MAX_REQUESTS_EXPORT == 11
+    assert result.row_count == 400
+    assert result.request_count == config.AIRTABLE_MAX_REQUESTS_EXPORT == 5
 
 
 def test_the_cap_stops_the_export(path: Path) -> None:
     before = path.read_bytes()
-    rows = [approved(f"Company {n}") for n in range(1_201)]
+    rows = [approved(f"Company {n}") for n in range(501)]
     with pytest.raises(airtable.RequestLimitError):
         run(path, *rows)
     assert path.read_bytes() == before

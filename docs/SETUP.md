@@ -73,18 +73,22 @@ Monthly API calls, for a 31-day month:
 | Job | Runs | Expected | Busiest | Worst case (hard caps) | Cap per run |
 | --- | --- | --- | --- | --- | --- |
 | Pipeline, twice a day | 62 | 186 | 248 | 434 | 7 |
-| Export reviewed records, daily | 31 | 62 | 93 | 341 | 11 |
+| Export reviewed records, twice a day | 62 | 124 | 186 | 310 | 5 |
 | Cleanup, weekly | 5 | 40 | 50 | 110 | 22 |
-| **Total** | | **288** | **391** | **885** | |
+| **Total** | | **350** | **484** | **854** | |
 
 - **Limit we set:** the worst case must stay at 900 or less. A test checks it.
 - **Pipeline calls:** one to look for `Pending` records of the same layoff, one to add notes if it finds any, and two to create candidates.
 - **Expected:** every run looks for Pending records and has a candidate, none needs a note, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
 - **Busiest:** every run also adds notes and creates 4 candidates, all are approved within a day, and the cleanup keeps up.
-- **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps. The export's cap covers a full base of 1,000 records with one retry.
-- **Seeds:** at most 11 calls per run. A run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap add up to more than 900. So early in a full month only 1 or 2 runs fit, and later more do.
+- **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps. The export's cap covers 500 `Approved` and `Rejected` records, or 400 with one retry. With more, the export fails with `export_failed` and publishes nothing: delete `Rejected` records that have no row in `data/entries.csv` by hand, or ask for a higher cap.
+- **Seeds:** at most 11 calls per run. A run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap add up to more than 900. So early in a full month only about 4 runs fit, and later more do.
 - **Not included:** other extra runs by hand, and anything else that uses the workspace's API.
 - **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
+
+### Cloudflare
+
+A Cloudflare Worker starts the scheduled runs. It fits the [Free plan](https://developers.cloudflare.com/workers/platform/limits/) and costs nothing: it uses 1 of the 5 cron triggers and about 24 of the 100,000 daily requests. No payment method is needed. Don't turn on a paid plan.
 
 ### The Airtable table
 
@@ -108,7 +112,7 @@ The pipeline's own token can't add or change fields, so any later change to them
 
 Before the matching code is pushed:
 
-1. Finish with every old record in `Entries`: they have no AI evidence, so the export would refuse them. Delete them, including any published one whose row the push removes. Do the last steps close together, because the export runs every day at 17:23 UTC (12:23 PM in New York, or 1:23 PM during daylight saving).
+1. Finish with every old record in `Entries`: they have no AI evidence, so the export would refuse them. Delete them, including any published one whose row the push removes. Do the last steps close together, because the export runs every day at 6:45 AM and 12:45 PM New York time.
 2. Add `Scope` and `AI Link` as single selects with the options above, spelled exactly like that.
 3. Add `AI Quote` (long text), `AI Speaker` (single line text) and `AI Statement Date` (date, ISO format, no time). `AI Statement URL` already exists.
 4. Add the option `SEC 6-K` to `Layoff Source`.
@@ -144,6 +148,7 @@ If a field or option is missing, Airtable refuses every new candidate and every 
 | `ANTHROPIC_ORGANIZATION_ID` | GitHub repository secret |
 | `ANTHROPIC_SERVICE_ACCOUNT_ID` | GitHub repository secret |
 | `ANTHROPIC_WORKSPACE_ID` | GitHub repository secret |
+| `GITHUB_TOKEN` (the scheduler's) | Cloudflare Worker secret. Nowhere else |
 | `DISCOVERY_TEST_COMPANY` | GitHub repository secret. A company name for the [discovery test](#testing-the-discovery-search), so it doesn't need rotating |
 
 The four `ANTHROPIC_` IDs can't sign in by themselves, so they don't need rotating. They are secrets and not GitHub Actions variables because this repo's Actions logs are public, and GitHub hides secrets in logs but not variables. Add or change one with `gh secret set NAME`. The values are in the Claude Console, with the federation rule.
@@ -179,6 +184,21 @@ To rotate it:
 
 To cut off access completely, choose **Delete token** instead.
 
+### The scheduler's GitHub token
+
+The scheduler needs a GitHub token to start workflows. **Rotate before: 1 year after you create it.** Put the exact expiry date in your calendar, with a reminder 2 weeks earlier. Once the token expires, no scheduled run starts, and the Worker sends no email about it.
+
+1. On GitHub, open **Settings > Developer settings > Personal access tokens > Fine-grained tokens** and choose **Generate new token**.
+2. Name it `botsourced-scheduler`, choose `coldwire-labs` as the resource owner, and set it to expire in 1 year.
+3. Under **Repository access**, choose **Only select repositories**, then `coldwire-labs/botsourced`.
+4. Under **Repository permissions**, set **Actions** to **Read and write**. GitHub adds **Metadata: Read-only** by itself. Add nothing else.
+5. Copy the token. GitHub shows it only once.
+6. In `scheduler/`, run `npx wrangler secret put GITHUB_TOKEN` and paste it when asked. Never put it in a file or on the command line.
+
+To rotate it, make a new token in the same way, run step 6 again, check the next run, then delete the old token. If it may have leaked, delete it on GitHub first.
+
+**What it can do:** start, cancel and disable any workflow in this repo, including the backfill and the discovery test, and delete run logs. It can't change code or read secrets. The spending caps still apply to every run.
+
 ## 3. Cost and secrets rules
 
 - **The Claude API has no stored key.** GitHub Actions signs in with Workload Identity Federation, and local runs use the `ant` CLI sign-in. `src/match.py` refuses to run if `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, even to an empty value, because either one replaces federation.
@@ -202,6 +222,13 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install --require-hashes -r requirements-dev.txt
 python -m pytest
+```
+
+The scheduler has its own tests, without dependencies. They need [Node.js](https://nodejs.org):
+
+```sh
+cd scheduler
+node --test
 ```
 
 ### Running the pipeline by hand
@@ -289,19 +316,55 @@ A manual pipeline run is a dry run unless you set `dry_run=false`.
 
 ### Schedules
 
-The schedules are on. Each one is under `on:` in its workflow file, and starts from the version on `main`:
+GitHub's own schedules never fired in this repo, so a Cloudflare Worker, `botsourced-scheduler`, starts the workflows. Its code is in `scheduler/`. It wakes up every hour at :45 and starts what is due in New York time, so daylight saving needs no change:
 
-| Workflow | Cron, in UTC | New York, winter (EST) | New York, daylight saving (EDT) |
-| --- | --- | --- | --- |
-| `pipeline.yml` | `17 12 * * *` and `17 0 * * *` | 7:17 AM and 7:17 PM every day | 8:17 AM and 8:17 PM every day |
-| `export.yml` | `23 17 * * *` | 12:23 PM every day | 1:23 PM every day |
-| `cleanup.yml` | `37 19 * * 0` | 2:37 PM every Sunday | 3:37 PM every Sunday |
+| Workflow | When, New York time |
+| --- | --- |
+| `pipeline.yml` | 4:45 AM and 5:45 PM every day |
+| `export.yml` | 6:45 AM and 12:45 PM every day |
+| `cleanup.yml` | 2:45 PM every Sunday |
 
-- **To change a time,** edit the workflow file, `SCHEDULES` in `tests/test_workflows.py`, `SCHEDULE` in `src/backfill.py` (the Airtable budget counts the runs from it) and this table together.
-- **To pause one,** run `gh workflow disable pipeline.yml`, and `gh workflow enable pipeline.yml` to start it again. While it is disabled, it can't be run by hand either.
-- **Time zone:** the cron lines are plain UTC, without a `timezone` key. So runs move one hour later in New York time during daylight saving (March to November). The 00:17 UTC run is still the evening before in New York, all year, and the discovery search treats it as the evening run.
-- **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
-- **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
+- **These pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The Worker sends `dry_run=false`. The dry-run default applies only when you start a run by hand.
+- **On GitHub they look like runs started by hand,** with the event `workflow_dispatch`, by the owner of the token.
+- **To change a time,** edit `scheduler/schedule.mjs`, `SCHEDULE` in `src/backfill.py` (the Airtable budget counts the runs from it), `SLOTS` in `tests/test_workflows.py` and this table together. Then deploy again. Pushing to GitHub doesn't update the Worker.
+- **Don't add `schedule:` to a workflow.** If GitHub's schedules start to work, every job would run twice.
+- **A missed run is not repeated.** Each pipeline run looks back several days, so the next one catches up.
+
+#### Deploying the scheduler
+
+You need a free Cloudflare account, [Node.js](https://nodejs.org) and [the token](#the-schedulers-github-token). `npx` downloads Cloudflare's Wrangler tool when it is needed. From the repo root:
+
+```sh
+cd scheduler
+npx wrangler login
+npx wrangler deploy
+npx wrangler secret put GITHUB_TOKEN
+```
+
+`login` opens the browser. The secret comes last because it belongs to the Worker, which the first deploy creates. A slot that falls between the two commands fails and starts nothing. After a change to the code, only `npx wrangler deploy` is needed. The secret stays. A new or changed cron trigger can take [up to 15 minutes](https://developers.cloudflare.com/workers/configuration/cron-triggers/) to work.
+
+#### Checking the scheduler
+
+In the [Cloudflare dashboard](https://dash.cloudflare.com), open **Workers & Pages** and choose `botsourced-scheduler`:
+
+- **Settings > Trigger Events > View events** lists the last 100 runs and whether each one failed. For a new Worker, it can take 30 minutes to fill.
+- **Observability** has the logs, for up to 7 days. Each line is a workflow name and GitHub's answer. An hour when nothing is due has no such line.
+
+| Log line | Meaning |
+| --- | --- |
+| `pipeline.yml: HTTP 200` or `HTTP 204` | GitHub accepted it. See the run with `gh run list --workflow pipeline.yml` |
+| `HTTP 401` | The token is missing, wrong or expired. [Replace it](#the-schedulers-github-token) |
+| `HTTP 403` or `HTTP 404` | The token doesn't cover this repo or lacks Actions write, or the workflow file was renamed |
+| `HTTP 422` | GitHub refused the request: the workflow is disabled, or its inputs have changed |
+| `no answer` | GitHub couldn't be reached within 30 seconds. The run may still have started, so check before you start it by hand |
+
+Check once a month, and whenever `logs/runs/` has no new log for a day.
+
+#### Pausing the scheduler
+
+- **One workflow:** `gh workflow disable pipeline.yml`, and `gh workflow enable pipeline.yml` to start it again. While it is disabled, it can't be run by hand either, and the Worker shows a failed run at its times.
+- **Everything:** in `scheduler/wrangler.toml`, set `crons = []` and run `npx wrangler deploy`. Don't remove or comment out the line: Cloudflare then [keeps the old trigger](https://developers.cloudflare.com/workers/wrangler/configuration/). To start again, restore `crons = ["45 * * * *"]` and deploy. Both can take up to 15 minutes to work. A test fails while it is paused, so that a pause isn't committed by accident.
+- **For good:** `npx wrangler delete` in `scheduler/` removes the Worker and its secret. Then delete the token on GitHub.
 
 ### Testing the discovery search
 
@@ -377,7 +440,7 @@ To try a seed again, fix the row and clear its `Result`.
 
 ### When a run fails
 
-A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs) the person who created the workflow, last edited its cron line, or last re-enabled it. Results from before the failure are still committed.
+GitHub [emails](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs) the person who started a run when it fails, if their notification settings allow it. For a scheduled run, that is the owner of the scheduler's token. If a run never started, see [Checking the scheduler](#checking-the-scheduler). Results from before the failure are still committed.
 
 | Exit code 1 | Warning in the log only |
 | --- | --- |
@@ -499,15 +562,9 @@ The site shows what companies said. It never says that AI caused a layoff.
 
 ## 8. Known limits
 
-### Schedules stop after 60 days without activity
+### Runs stop if the scheduler stops
 
-GitHub [disables scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows) in a public repo after 60 days with no repository activity. Every run commits a log, which should count, but GitHub doesn't define "activity". If the schedules stop, turn each one back on:
-
-```sh
-gh workflow enable pipeline.yml
-gh workflow enable export.yml
-gh workflow enable cleanup.yml
-```
+If the scheduler's token expires or its Worker is removed, no scheduled run starts and nothing sends an email. See [Checking the scheduler](#checking-the-scheduler). GitHub's rule that turns off schedules after 60 days without activity doesn't matter here, because no workflow has one.
 
 ### `data/seen.csv` can be guessed at
 

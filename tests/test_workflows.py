@@ -4,32 +4,27 @@ import os
 import re
 import subprocess
 import textwrap
+import tomllib
+from calendar import day_abbr
 from pathlib import Path
 
 import pytest
 
 from src import backfill, public_files
 
-# Temporary, and not part of the project: it only tests whether scheduled runs fire.
-IGNORED = "schedule-check.yml"
-WORKFLOWS = {
-    path.name: path.read_text()
-    for path in Path(".github/workflows").glob("*.yml")
-    if path.name != IGNORED
-}
+WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
 TEST = "discovery-test.yml"
 CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)
-# The cron lines, all in UTC, which GitHub uses without a timezone key.
-# commit.yml runs only when another workflow calls it.
-SCHEDULES = {
-    "pipeline.yml": ["17 12 * * *", "17 0 * * *"],
-    "export.yml": ["23 17 * * *"],
-    "cleanup.yml": ["37 19 * * 0"],
-    "backfill.yml": [],
-    "commit.yml": [],
-    TEST: [],
-}
+SCHEDULER = Path("scheduler")
+# What the scheduler starts, in New York time, as in docs/SETUP.md.
+SLOTS = [
+    ("04:45", "pipeline.yml", ""),
+    ("17:45", "pipeline.yml", ""),
+    ("06:45", "export.yml", ""),
+    ("12:45", "export.yml", ""),
+    ("14:45", "cleanup.yml", "Sun"),
+]
 
 
 def test_the_expected_workflows_exist() -> None:
@@ -55,25 +50,37 @@ def test_security_rules(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", WORKFLOWS)
-def test_schedules(name: str) -> None:
-    text = WORKFLOWS[name]
-    expected = "".join(f'    - cron: "{cron}"\n' for cron in SCHEDULES[name])
-    triggers = text.split("\non:\n")[1].split("\npermissions:\n")[0]
-    if expected:
-        # The schedule is the last trigger, and it has nothing but these lines.
-        assert triggers.startswith("  workflow_dispatch:\n")
-        assert triggers.endswith(f"\n  schedule:\n{expected}")
-    assert text.count("schedule:") == bool(expected)
-    assert text.count("cron:") == len(SCHEDULES[name])
-    assert "timezone:" not in text
+def test_github_schedules_nothing(name: str) -> None:
+    """The scheduler starts the workflows, so a schedule here would run them twice."""
+    assert "schedule:" not in WORKFLOWS[name]
+    assert "cron:" not in WORKFLOWS[name]
+
+
+def test_the_scheduler_starts_the_agreed_runs() -> None:
+    text = (SCHEDULER / "schedule.mjs").read_text()
+    slot = r'\{ time: "(\d\d:\d\d)", file: "([\w.-]+)"(?:, day: "(\w+)")? \}'
+    assert re.findall(slot, text) == SLOTS
+    assert text.count("{ time:") == len(SLOTS)
+    for _, name, _ in SLOTS:
+        assert "\n  workflow_dispatch:" in WORKFLOWS[name]
+    # Only the pipeline has an input, and it must be a real run.
+    assert '"pipeline.yml": { dry_run: "false" },' in text
 
 
 def test_the_backfill_budget_knows_every_scheduled_run() -> None:
-    known: dict[str, list[str]] = {name: [] for name in WORKFLOWS}
-    for job, hour, minute, weekday in backfill.SCHEDULE:
-        day = "*" if weekday is None else (weekday + 1) % 7  # Cron counts from Sunday.
-        known[f"{job}.yml"].append(f"{minute} {hour} * * {day}")
-    assert known == SCHEDULES
+    known = [
+        (f"{hour:02}:{minute:02}", f"{job}.yml", "" if weekday is None else day_abbr[weekday])
+        for job, hour, minute, weekday in backfill.SCHEDULE
+    ]
+    assert known == SLOTS
+
+
+def test_the_scheduler_has_no_public_address_and_no_secret() -> None:
+    settings = tomllib.loads((SCHEDULER / "wrangler.toml").read_text())
+    assert settings["name"] == "botsourced-scheduler"
+    assert settings["triggers"] == {"crons": ["45 * * * *"]}
+    assert settings["workers_dev"] is settings["preview_urls"] is False
+    assert not {"route", "routes", "vars"} & settings.keys()
 
 
 def test_the_backfill_takes_only_a_mode() -> None:
@@ -85,11 +92,8 @@ def test_the_backfill_takes_only_a_mode() -> None:
     assert text.count("${{ inputs.") == 1 and "MODE: ${{ inputs.mode }}" in text
 
 
-def test_a_scheduled_pipeline_run_is_a_real_run() -> None:
-    """A scheduled run has no inputs, so inputs.dry_run is empty, which counts as false.
-
-    Each use must therefore mean a real run when it is empty, and a dry run only when it is true.
-    """
+def test_only_dry_run_makes_a_dry_run() -> None:
+    """The scheduler sends dry_run=false, and that must mean a real run everywhere it is used."""
     uses = [line.strip() for line in WORKFLOWS["pipeline.yml"].splitlines() if "inputs." in line]
     assert uses == [
         "DRY_RUN: ${{ inputs.dry_run && '1' || '' }}",

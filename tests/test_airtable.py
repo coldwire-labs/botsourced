@@ -853,17 +853,16 @@ def test_a_missing_committed_file_is_an_error(repo: Path) -> None:
 
 
 def test_the_worst_month_stays_within_the_agreed_calls() -> None:
-    """62 pipeline runs, 31 exports and 5 cleanups, each at its cap. Agreed limit: 900."""
+    """62 pipeline runs, 62 exports and 5 cleanups, each at its cap. Agreed limit: 900."""
     worst = (
         62 * config.AIRTABLE_MAX_REQUESTS_PIPELINE
-        + 31 * config.AIRTABLE_MAX_REQUESTS_EXPORT
+        + 62 * config.AIRTABLE_MAX_REQUESTS_EXPORT
         + 5 * config.AIRTABLE_MAX_REQUESTS_CLEANUP
     )
-    assert worst == 885 <= 900
-    # A full base still fits in one export, and in one cleanup with all its deletions.
+    assert worst == 854 <= 900
+    # A full base fits in one cleanup with all its deletions.
     pages = config.AIRTABLE_RECORD_LIMIT // config.AIRTABLE_PAGE_SIZE
     deletions = config.AIRTABLE_MAX_DELETES_PER_CLEANUP // config.AIRTABLE_BATCH_SIZE
-    assert config.AIRTABLE_MAX_REQUESTS_EXPORT >= pages
     assert config.AIRTABLE_MAX_REQUESTS_CLEANUP >= pages + deletions
 
 

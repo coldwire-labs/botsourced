@@ -10,7 +10,7 @@ Project context for Claude Code. Read this before every task in this repo.
 - Don't start subagents unless the maintainer asks. Do research and file reads inline.
 - Do only the task asked. If a task needs a design decision that is not covered here, stop and ask instead of guessing.
 - Never add a dependency without asking first. Prefer the standard library.
-- When done, report the pytest counts, the file list and any manual steps.
+- When done, report the pytest counts (and `node --test` in `scheduler/`, if it changed), the file list and any manual steps.
 
 ## What this project is
 
@@ -24,7 +24,7 @@ Scope at launch: worldwide, with the number as the company states it and a `Scop
 
 ## Architecture
 
-GitHub Actions runs the pipeline at 12:17 and 00:17 UTC, the export at 17:23 UTC, and the cleanup at 19:37 UTC on Sundays. In New York that is 7:17 AM and 7:17 PM, 12:23 PM, and 2:37 PM in winter, and one hour later during daylight saving (March to November). The cron lines are plain UTC, without a `timezone` key. Scheduled pipeline runs are real runs. `commit.yml`, `backfill.yml` and `discovery-test.yml` have no schedule. A test checks the exact cron lines. The steps:
+GitHub Actions runs the jobs, and a Cloudflare Worker in `scheduler/` starts them, because GitHub's own schedules never fired in this repo. In New York time, all year: the pipeline at 4:45 AM and 5:45 PM, the export at 6:45 AM and 12:45 PM, and the cleanup at 2:45 PM on Sundays. No workflow may have a `schedule:` block. Scheduled pipeline runs are real runs. The Worker never starts `commit.yml`, `backfill.yml` or `discovery-test.yml`. A test compares the Worker's times with `backfill.SCHEDULE`. The steps:
 
 1. Collect new layoff events from official sources: SEC EDGAR (8-K Items 2.05, 2.02, 7.01 and 8.01, and 6-K, with their EX-99 press releases) and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Outside Item 2.05, a filing counts only if fixed rules find a sentence with the size of a new layoff. Each filing day is read once: a pipeline log lists finished days in `edgar_days_done`. Then `discover.py` makes two Claude web search requests for layoffs anywhere of 100+ employees or 5%+ of staff announced in the last 3 days: AI-linked and tech layoffs in the morning, other industries and non-US companies in the evening. The first searches only sec.gov, the press wires and `SEARCHABLE_OUTLETS`; the second searches everything but the blocklists. If a site refuses the first request, the second gets all 4 searches and the log has the warning `discovery_domains_refused`. Code fetches each allowed page and keeps the layoff only if the company name and the number are on the page, in a sentence about job cuts.
    A page on any other news site is only a lead: never open it. The layoff must be confirmed, in this order: a filing read in this run; the company's 8-K or 6-K from 1 day before to 6 days after the announcement (`sec_lookup.py`); the allowed page Claude gave; one paid search, at most 2 per run. The page that confirms it is the `Layoff URL`, and the lead's URL goes in `Reviewer Notes`, marked as not read. An unconfirmed lead is only counted, with a fixed reason.
@@ -37,7 +37,7 @@ GitHub Actions runs the pipeline at 12:17 and 00:17 UTC, the export at 17:23 UTC
 5. The page check returns `verified`, `needs_review`, `failed` or `unreachable`. Only `verified` or `needs_review` goes on, with the reason in `Reviewer Notes`. If the AI quote fails, nothing goes to Airtable; only the reason is logged, without the company. If the people-first statement fails, the entry goes ahead without it.
    The second check can only lower an AI label or reject a quote, never raise one. If it gives no usable answer, nothing is created and the layoff is tried again.
 6. Candidates go to Airtable as `Pending`: at most 4 layoffs are researched per run, 10 for seeds. The run log is written to `logs/runs/`. Run logs, workflow output and artifacts are public: totals and fixed reasons only, never a name, quote, URL or Candidate ID of an unpublished candidate.
-7. A daily export appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
+7. An export, twice a day, appends new `Approved` Airtable records to `data/entries.csv` and removes published rows whose record is now `Rejected`. It never rebuilds the file.
    A weekly cleanup then makes room in Airtable (see "Permanent record and cleanup").
 8. The public site in `site/` is static HTML, CSS and JavaScript served by GitHub Pages. It reads `data/entries.csv` in the browser and shows a sortable table. No build step, no framework, no tracking scripts. Pages source is "GitHub Actions": `.github/workflows/pages.yml` runs on every push to `main`, copies `site/` plus `data/entries.csv` into one artifact, and deploys it with the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions.
    Wording: "Linked the cuts to AI" for `AI cited`; for `AI in context`, "Mentioned AI alongside the cuts" if it is from the same announcement, or "Mentioned AI N weeks before the cuts" (or "after"); scope as "400 worldwide" or "536 in the US"; footer "We show what each company said. We don't claim that AI caused any layoff." Never write that AI caused a layoff.
@@ -86,6 +86,7 @@ GitHub Actions runs the pipeline at 12:17 and 00:17 UTC, the export at 17:23 UTC
 | `src/backfill.py` | Backfill rules: weeks left, spending caps, Airtable guard, and the check of a seed |
 | `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup`, `backfill weeks\|seeds`, `discovery-test` |
 | `.github/workflows/` | One workflow for each job, and `commit.yml`, the only one with write access |
+| `scheduler/` | Cloudflare Worker that starts the workflows: `schedule.mjs` (times), `worker.mjs`, `wrangler.toml`, and its tests (`node --test`) |
 | `site/` | Public static site for GitHub Pages |
 | `data/` | `entries.csv` (the permanent public record), `seen.csv` (dedup) |
 | `logs/runs/` | One JSON log per run |
@@ -121,10 +122,17 @@ GitHub Actions runs the pipeline at 12:17 and 00:17 UTC, the export at 17:23 UTC
 - The log explains an empty discovery answer: how many pages the searches returned, by kind of site (`results_...`), and Claude's own counts of the layoffs that it left out, by fixed reason. Those counts decide nothing.
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
 
+**Scheduler (Cloudflare Worker)**
+- Free plan. No public address: only a `scheduled` handler, `workers_dev = false`, no routes. No npm dependencies in the Worker.
+- Its one secret, `GITHUB_TOKEN`, is set with `wrangler secret put` and never goes in a file. It is a fine-grained token for this repo only, with Actions read and write, and it expires after 1 year.
+- It logs only the workflow name and HTTP status. It never repeats a request, because a run may already have started and spends money.
+- It sends `dry_run: "false"` to `pipeline.yml`, whose default is a dry run.
+- Never deploy it or change its secret. A maintainer does that.
+
 **Airtable**
 - Free plan: 1,000 records per base, 1,000 API calls per month, 5 requests per second.
 - Batch writes in groups of 10. Never list the whole table to dedup; `data/seen.csv` is the dedup source.
-- The 1,000 calls are per workspace. Budget for a 31-day month: 288 expected, 391 busiest, 885 if every run reaches its hard cap. The worst case must stay at 900 or less. Caps per run, retries included: pipeline 7, export 11, cleanup 22. The full table is in `docs/SETUP.md`; keep both in step with `config.py`.
+- The 1,000 calls are per workspace. Budget for a 31-day month: 350 expected, 484 busiest, 854 if every run reaches its hard cap. The worst case must stay at 900 or less. Caps per run, retries included: pipeline 7, export 5, cleanup 22. The full table is in `docs/SETUP.md`; keep both in step with `config.py`.
 - Log the call count per run.
 
 **Permanent record and cleanup**
@@ -167,7 +175,7 @@ The code never writes `Approved`. Only a human does. In an existing record of `E
 
 ## Security rules
 
-- No secrets in code, logs, commits or test fixtures. Secrets come only from environment variables: `AIRTABLE_TOKEN`, `AIRTABLE_BASE_ID`.
+- No secrets in code, logs, commits or test fixtures. Secrets come only from environment variables: `AIRTABLE_TOKEN`, `AIRTABLE_BASE_ID`. The scheduler's `GITHUB_TOKEN` is a Worker secret.
 - **The Claude API uses Workload Identity Federation, not an API key.** In GitHub Actions, the workflow requests GitHub's OIDC token (`permissions: id-token: write`, audience `https://api.anthropic.com`), writes it to the file named by `ANTHROPIC_IDENTITY_TOKEN_FILE`, and the Anthropic SDK exchanges it for a short-lived access token. The federation rule only accepts tokens from `coldwire-labs/botsourced` on `main`, so forks and pull requests can't use it. Follow https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions exactly. The rule, organization, service account and workspace IDs can't sign in by themselves, but they are stored as GitHub Actions **secrets** (`secrets.ANTHROPIC_FEDERATION_RULE_ID`, `secrets.ANTHROPIC_ORGANIZATION_ID`, `secrets.ANTHROPIC_SERVICE_ACCOUNT_ID`, `secrets.ANTHROPIC_WORKSPACE_ID`), because this repo's Actions logs are public and GitHub masks secrets there but not variables. Pass them as env to the step that calls Claude only. Never use `vars.` in a workflow.
   The rule only accepts `event_name` of `schedule` or `workflow_dispatch`, from `coldwire-labs/botsourced` on `refs/heads/main`. A `push`-triggered job will be rejected by design. Never add an `ANTHROPIC_API_KEY` secret. For local runs, sign in with the `ant` CLI; never ask for a key. The federation rule issues 10-minute tokens, so fetch the GitHub OIDC token right before the Claude API step (not at job start), and if a Claude call fails with an auth error, fetch a fresh OIDC token once and retry.
 - Never read, print or edit `.env`. Use `.env.example` for documentation.
@@ -193,7 +201,7 @@ Maintain `docs/SETUP.md` as the single setup and operations guide for maintainer
 3. The cost and secrets rules above, in plain language.
 4. Repo security settings: secret scanning and push protection on, Actions read-only by default, approval required for outside contributors, ruleset on `main`.
 5. How to run tests and the pipeline locally.
-6. Known limits: GitHub disables scheduled workflows in public repos after 60 days without activity; scheduled runs can be delayed; Airtable free plan limits.
+6. Known limits: no runs start if the scheduler's token expires; Airtable free plan limits.
 
 ## Code standards
 
