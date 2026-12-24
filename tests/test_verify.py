@@ -123,6 +123,7 @@ def net(monkeypatch: pytest.MonkeyPatch) -> FakeNet:
     monkeypatch.setattr(socket, "getaddrinfo", fake.getaddrinfo)
     monkeypatch.setattr(socket, "create_connection", fake.create_connection)
     monkeypatch.setattr(config, "VERIFY_BACKOFF_SECONDS", 0)
+    monkeypatch.setattr(verify, "ROBOTS_CACHE", {})
     return fake
 
 
@@ -623,3 +624,84 @@ def test_company_is_found(company: str, text: str) -> None:
 )
 def test_company_miss_needs_review(company: str, text: str) -> None:
     assert check_html(f"<p>{text}</p><p>{QUOTE}</p>", company=company) == Status.NEEDS_REVIEW
+
+
+# --- robots.txt of news outlets ---
+
+OUTLET = "www.reuters.com"
+ARTICLE = f"https://{OUTLET}/business/acme"
+
+
+def robots(text: str, status: int = 200, content_type: str = "text/plain") -> bytes:
+    return http(text, status=status, content_type=content_type)
+
+
+def fetch(net: FakeNet, url: str, *responses: Any) -> verify.Page:
+    net.dns = {name: [IP] for name in (HOST, OUTLET, "www.sec.gov", "www.prnewswire.com")}
+    net.responses = list(responses)
+    return verify.PageClient(context=net).get(url)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        robots("User-agent: *\nDisallow: /private/"),
+        robots("User-agent: *\nDisallow: /\n\nUser-agent: Botsourced\nAllow: /"),
+        robots("User-agent: OtherBot\nDisallow: /"),
+        robots(""),
+        robots("", status=404),
+    ],
+)
+def test_an_outlets_page_is_read_if_its_rules_allow_it(net: FakeNet, rules: bytes) -> None:
+    assert fetch(net, ARTICLE, rules, http()).html == PAGE
+    assert net.requests[0].startswith(b"GET /robots.txt ")
+    assert all(config.VERIFY_USER_AGENT.encode() in request for request in net.requests)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "User-agent: *\nDisallow: /",
+        "User-agent: *\nDisallow: /business/",
+        "User-agent: *\nAllow: /\n\nUser-agent: botsourced\nDisallow: /",
+    ],
+)
+def test_an_outlets_page_is_not_read_if_its_rules_forbid_it(net: FakeNet, text: str) -> None:
+    with pytest.raises(verify.RefusedError, match="^robots.txt does not allow us$"):
+        fetch(net, ARTICLE, robots(text))
+    assert len(net.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [robots("", status=403)],
+        [robots("", status=503)] * config.VERIFY_MAX_ATTEMPTS,
+        [robots("<html>Are you a robot?</html>", content_type="text/html")],
+    ],
+)
+def test_unknown_rules_mean_the_page_is_not_read(net: FakeNet, responses: list[bytes]) -> None:
+    with pytest.raises(verify.UnreachableError, match="robots.txt could not be read"):
+        fetch(net, ARTICLE, *responses)
+    assert net.responses == []
+
+
+def test_the_rules_are_read_once_per_run(net: FakeNet) -> None:
+    fetch(net, ARTICLE, robots("User-agent: *\nDisallow: /private/"), http())
+    fetch(net, f"{ARTICLE}-2", http())
+    with pytest.raises(verify.RefusedError):
+        fetch(net, f"https://{OUTLET}/private/a")
+    assert len(net.requests) == 3
+
+
+def test_the_rules_apply_after_a_redirect_too(net: FakeNet) -> None:
+    with pytest.raises(verify.RefusedError, match="robots.txt does not allow us"):
+        fetch(net, URL, redirect(ARTICLE), robots("User-agent: *\nDisallow: /"))
+
+
+@pytest.mark.parametrize(
+    "url", [URL, "https://www.sec.gov/a", "https://www.prnewswire.com/news/a"]
+)
+def test_other_sites_are_read_without_the_rules(net: FakeNet, url: str) -> None:
+    assert fetch(net, url, http()).html == PAGE
+    assert len(net.requests) == 1

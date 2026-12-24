@@ -126,33 +126,33 @@ def test_an_upper_limit_in_the_us_is_not_exact() -> None:
     assert find_us_numbers(text) == {300: (text, False)}
 
 
-# --- Spotify's 6-K of December 9, 2026, word for word ---
+# --- A filing that gives a count and a share: "by approximately N employees, or approximately N%" ---
 
-SPOTIFY = (
-    "On December 9, 2026, Spotify Technology S.A. (the \u201cCompany\u201d) announced organizational "
+ZORVOX = (
+    "On December 3, 2026, Zorvox Technology S.A. (the \u201cCompany\u201d) announced organizational "
     "changes intended to better align operations with its strategic priorities, including a "
-    "reduction of its workforce by approximately 400 employees, or approximately 5%."
+    "reduction of its workforce by approximately 700 employees, or approximately 8%."
 )
-SPOTIFY_NEXT = (
-    " The Company estimates that it will incur approximately \u20ac40-\u20ac45 million in charges in "
+ZORVOX_NEXT = (
+    " The Company estimates that it will incur approximately \u20ac60-\u20ac65 million in charges in "
     "the fourth quarter of 2026, primarily consisting of severance-related payments, partially "
     "offset by forfeitures of equity awards by departing employees. The Company also intends to "
     "propose further organizational changes in certain jurisdictions, which are subject to "
-    "consultation with works councils and could affect up to approximately 250 additional roles "
+    "consultation with works councils and could affect up to approximately 350 additional roles "
     "in 2027."
 )
 
 
-@pytest.mark.parametrize("text", [SPOTIFY, SPOTIFY + SPOTIFY_NEXT])
-def test_the_spotify_filing_is_read(text: str) -> None:
+@pytest.mark.parametrize("text", [ZORVOX, ZORVOX + ZORVOX_NEXT])
+def test_a_filing_with_a_count_and_a_share_is_read(text: str) -> None:
     size = read_headcount(text)
-    assert size and (size.employees, size.workforce_fraction) == (400, 0.05)
-    assert size.sentences == (SPOTIFY,)
+    assert size and (size.employees, size.workforce_fraction) == (700, 0.08)
+    assert size.sentences == (ZORVOX,)
 
 
-def test_the_spotify_numbers_are_found_on_a_page() -> None:
-    assert find_number(SPOTIFY, 400, False) == (SPOTIFY, True)
-    assert find_number(SPOTIFY, 5, True) == (SPOTIFY, True)
+def test_its_numbers_are_found_on_a_page() -> None:
+    assert find_number(ZORVOX, 700, False) == (ZORVOX, True)
+    assert find_number(ZORVOX, 8, True) == (ZORVOX, True)
 
 
 @pytest.mark.parametrize(
@@ -185,7 +185,7 @@ FILED = date(2026, 12, 9)
 @pytest.mark.parametrize(
     "text",
     [
-        SPOTIFY,
+        ZORVOX,
         "The Company will lay off approximately 1,200 employees.",
         "We are eliminating 300 positions worldwide.",
         "The reduction in force affects 20% of our workforce.",
@@ -233,7 +233,7 @@ def test_last_quarter_is_not_old_in_january() -> None:
         ("It will cut 1,500 jobs worldwide, including 300 in the U.S.", 300, None, "US"),
         ("It will cut 300 jobs in Germany.", 300, "Outside US", "Outside US"),
         # A number without a place is the whole company's.
-        (SPOTIFY, 400, None, "Worldwide"),
+        (ZORVOX, 700, None, "Worldwide"),
     ],
 )
 def test_scope_comes_from_the_text_first(

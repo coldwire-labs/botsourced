@@ -19,10 +19,12 @@ These caps are in `src/config.py`. Raising one needs maintainer approval and an 
 | Cap | Value | Setting |
 | --- | --- | --- |
 | Spend per run | $0.18 | `MATCH_MAX_DOLLARS_PER_RUN` |
-| Discovery searches per run | 4 | `DISCOVERY_MAX_SEARCHES` |
+| Discovery searches per run | 4, over two requests | `DISCOVERY_MAX_SEARCHES` |
+| Searches to confirm a lead, per run | 2 | `CONFIRM_MAX_SEARCHES_PER_RUN` |
 | Layoffs researched per run | 4 | `MATCH_MAX_COMPANIES_PER_RUN` |
 | AI evidence searches per layoff | 2 | `EVIDENCE_MAX_SEARCHES` |
 | People-first searches per layoff | 2 | `MATCH_MAX_SEARCHES_PER_COMPANY` |
+| Set aside before a search to confirm a lead | $0.02 | `CONFIRM_RESERVE_DOLLARS` |
 | Set aside before each layoff | $0.07 | `MATCH_RESERVE_DOLLARS` |
 | Set aside before a people-first search | $0.05 | `STATEMENT_RESERVE_DOLLARS` |
 
@@ -32,7 +34,8 @@ About what each part costs:
 
 | Part | Cost |
 | --- | --- |
-| Discovery: 4 searches | $0.049 |
+| Discovery: 2 requests with 2 searches each | $0.05 |
+| A search to confirm a lead | $0.013 |
 | One [discovery test](#testing-the-discovery-search) | $0.05 |
 | A layoff with no link to AI | $0.026 |
 | The second check of one quote | $0.01 to $0.03 |
@@ -46,8 +49,8 @@ About what each part costs:
 
 - **Not included:** discovery tests, about $0.05 each time you start one. They are not in the logs in `logs/runs/`.
 - **WARN notices** for fewer than 250 employees cost nothing: they are not searched for (`WARN_MIN_SEARCH_EMPLOYEES`).
-- **Discovery** is one request per run that looks for newly announced layoffs. See [Discovery search](#discovery-search).
-- **The costs of the parts are estimates.** Only discovery's comes from real runs. Check the others against the `dollars` in the run logs.
+- **Discovery** is two requests per run that look for newly announced layoffs, and at most 2 searches to confirm what they found. All of it counts toward the $0.18, so a run that uses both has room for about 2 AI evidence searches instead of 3. See [Discovery search](#discovery-search).
+- **The costs of the parts are estimates.** Discovery's is based on real runs with one request instead of two. Check the others against the `dollars` in the run logs.
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
 - **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
 
@@ -302,7 +305,7 @@ The schedules are on. Each one is under `on:` in its workflow file, and starts f
 
 ### Testing the discovery search
 
-`discovery-test.yml` runs the discovery search on past dates, to see whether it finds a layoff that you know about. It makes one Claude request and checks the pages as usual. It has no Airtable access, saves nothing and commits nothing.
+`discovery-test.yml` runs the discovery search on past dates, to see whether it finds a layoff that you know about. It makes the two discovery requests and checks the pages and SEC filings as usual, but makes no paid search to confirm a lead. It has no Airtable access, saves nothing and commits nothing.
 
 1. Store the company to look for. The command asks for the name, so it stays out of your shell history. Use the short name that every article uses:
 
@@ -320,13 +323,14 @@ The schedules are on. Each one is under `on:` in its workflow file, and starts f
 
 | `control` | Meaning |
 | --- | --- |
-| `control_passed` | Claude listed the company, and a page supported it |
+| `control_passed` | Claude listed the company, and an allowed page or an SEC filing supported it. The `confirmed_...` counts are above 0 if a lead was confirmed |
+| `control_unconfirmed` | Claude listed it from a news site that can't support an entry, and nothing confirmed it. `control_reason` says why. The pipeline might still confirm it with a paid search |
 | `control_refused` | Claude listed it, but our checks refused it. `control_reason` says why |
 | `control_not_returned` | Claude did not list it. The `left_out_...` counts may show why |
 | Empty | There was no usable answer. See `errors` |
 
 - **Never name the company** in an input, a commit or an issue. The log is public.
-- **Cost:** about $0.05. The run fails with `discovery_test_over_limit` if it cost more than $0.06 (`DISCOVERY_TEST_MAX_DOLLARS`). This is checked afterwards, because the API can't stop a request at a price. The request is never repeated after it may have been billed.
+- **Cost:** about $0.05. The run fails with `discovery_test_over_limit` if both requests together cost more than $0.06 (`DISCOVERY_TEST_MAX_DOLLARS`). This is checked afterwards, because the API can't stop a request at a price. A request is never repeated after it may have been billed.
 - **One test is not proof.** Claude's answers vary, and there is more news about past dates now than there was then.
 
 ### Seeds and the paused backfill
@@ -377,9 +381,9 @@ A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/work
 
 | Exit code 1 | Warning in the log only |
 | --- | --- |
-| EDGAR fails | California answers HTTP 403 (`warn_blocked: CA`) |
+| EDGAR fails, also when it is asked to confirm a lead | California answers HTTP 403 (`warn_blocked: CA`) |
 | Any other WARN failure, including New York's source check | WARN date gaps, missing EDGAR days |
-| Claude sign-in, a request or a search fails, for discovery too | A spending cap was reached, or discovery ran out of time (`discovery_incomplete`) |
+| Claude sign-in, a request or a search fails, for discovery too | A spending cap was reached, discovery ran out of time (`discovery_incomplete`), or a site refused Claude's search (`discovery_domains_refused`) |
 | Airtable fails, or a candidate breaks the entry rules | Invalid model answer (`discovery_invalid_answer` for discovery), or a page `failed` or `unreachable` |
 | A recent run log can't be read (`logs_unreadable`) | The second check gave no usable answer (`second_check_unusable`). The layoff is tried again |
 | `data/seen.csv` is malformed, or a file can't be written | Single bad rows skipped |
@@ -395,9 +399,12 @@ The log gives the kind of failure for each source, never a URL or page text:
 | `warn_failed: TX ParseError`, or another error name | The file could not be read, or the connection failed |
 | `warn_failed: TX WarnError` | The file broke one of our own checks, so its format has probably changed |
 | `edgar_failed: HTTP 403` | The same codes, for SEC EDGAR |
-| `discovery_failed: APITimeoutError`, or another error name | The discovery request failed. The other sources were still used |
+| `discovery_failed: APITimeoutError`, or another error name | A discovery request, or a search to confirm a lead, failed. Everything else was still used |
+| `sec_lookup_failed: HTTP 403`, or another code | The SEC's files could not be read to confirm a lead |
 
-For the full message, run `python -m src.collect_warn` on your own computer. **Never change the User-Agent or disguise the client to get past a block.** If a state blocks us, drop the state. California is the one exception: it blocks GitHub's servers, so we keep asking and log a warning.
+**If a log has the warning `discovery_domains_refused`,** a news outlet has begun to block Claude's search. Nothing was billed for the refused request, and the other one got all 4 searches. A dry run on your own computer shows which site it was. Add it to `SEARCH_BLOCKED_OUTLETS` in `src/config.py`, or the warning comes back in every run.
+
+For the full message of a WARN failure, run `python -m src.collect_warn` on your own computer. **Never change the User-Agent or disguise the client to get past a block.** If a state blocks us, drop the state. California is the one exception: it blocks GitHub's servers, so we keep asking and log a warning.
 
 A state that stays down sends an email after every run until it is fixed or removed.
 
@@ -408,9 +415,11 @@ Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` s
 - **`waiting`** is how many new layoffs were not finished, because of the caps or a failure. They are tried again until they leave the look-back window: 3 days for discovery, 7 for SEC filings, 45 for WARN notices.
 - **`searched_sec`, `searched_discovery`, `searched_warn`** count the layoffs that an AI evidence search was made for, by main source.
 - **`warn_under_250`** counts new layoffs that were not searched for, because WARN notices are the only source and add up to fewer than 250 employees over all states. They are not in `waiting`, and not marked as seen: they are counted again in each run, and searched for once more notices or an announcement come.
-- **`discovery_results`** is how many different pages the search returned, and `discovery_results_listed` how many were on a listed outlet or press wire. A company's own site is not in the second number.
+- **`discovery_results`** is how many different pages the searches returned. The next five split them by site: `results_listed` (outlets in `MAJOR_OUTLETS`), `results_wire`, `results_sec`, `results_blocked` (sites that we tell the search to leave out, so it should be 0) and `results_other`. The last one includes companies' own sites, because code can't tell those from other news sites.
 - **`left_out_...`** is Claude's own count of the layoffs that it saw and did not list, by reason. Treat it as a guide: code can't check it.
-- **`discovery_...`** counts what became of Claude's leads: `found` in its answer, `invalid`, `refused` because the page didn't support them, `unreachable`, `unchecked`, and `leads` that passed.
+- **`discovery_...`** counts what became of Claude's leads: `found` in its answer, `invalid`, `refused` because the page didn't support them, `unreachable`, `unchecked`, `repeated` because the first request had already given the company, `unconfirmed`, and `leads` that passed.
+- **`confirmed_sec`, `confirmed_company`, `confirmed_outlet`** count the leads from other news sites that were confirmed, by what confirmed them. A press wire counts as the company. `confirmation_searches` is how many paid searches that took.
+- **`unconfirmed: ...` in `reasons`** says why a lead was not confirmed: `no SEC filing or allowed page found`, `the page found does not give the number`, or `no budget left to search`.
 - **`merged_into_pending`** counts new layoffs that were added to a record already waiting for review.
 - **`ai_quotes_found`, `no_ai_quote`** count the results of the AI evidence search.
 - **`second_check_confirmed`, `..._lowered`, `..._rejected`, `..._unusable`** count the second check's answers, for both kinds of quote.
@@ -456,6 +465,10 @@ Each URL must be on the company's own site, sec.gov, a press-release wire, a sta
 
 - **A site named like the company** counts as its own, but gets a CHECK line in `Reviewer Notes` unless the names match exactly.
 - **An outlet on the list may still block us.** Then its page can't be checked, and it isn't used.
+- **`robots.txt` comes first.** Before any page on a listed outlet is opened, the code reads that outlet's `robots.txt`, once per run. It follows the rules for Botsourced, or those for every robot (`*`) if there are none for us. If they don't allow the page, it is refused with `robots.txt does not allow us`. If the file can't be read, the page isn't opened either. A site without the file has no rules. This is not needed for the company's own site, sec.gov or a press wire.
+- **17 outlets block Claude's search:** Reuters, AP, the BBC (bbc.com and bbc.co.uk), The New York Times, The Wall Street Journal, the Financial Times, The Guardian, The Economist, MarketWatch, The Verge, The Globe and Mail, the Los Angeles Times, Politico, USA Today, DW and The Straits Times. Claude's API refuses a whole request that names one of them, because these sites don't let Anthropic's crawler in. So `SEARCH_BLOCKED_OUTLETS` keeps them out of the first discovery request, and Claude's searches don't return their pages. They stay in `MAJOR_OUTLETS`, because a [seed](#the-seeds-table) may link to one if our own page check can open it. Last checked on December 23, 2026.
+- **Any other news site can only give a lead.** Its page is never opened and never supports an entry. Trade sites such as Music Business Worldwide and DJ Mag are used this way.
+- **Never a lead:** the trackers, aggregators, republishers, forums and blogs in `LEAD_BLOCKED_DOMAINS`, and social media.
 - **Never read:** the sites in `NO_FETCH_DOMAINS`, now only TechCrunch, whose terms don't allow automated reading.
 
 ### What the site says
@@ -478,6 +491,7 @@ The site shows what companies said. It never says that AI caused a layoff.
 - **Small layoffs outside the US and the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
 - **Layoffs of under 250 people that only a WARN notice shows.** We don't search for a link to AI for them.
 - **California layoffs, while its site blocks us,** unless an SEC filing or the discovery search finds them.
+- **Layoffs that only an unlisted news site reports.** Without an SEC filing, a company page or a listed outlet that confirms it, a lead is only counted.
 - **Layoffs that the search doesn't surface.** A web search doesn't return everything, and it only looks back 3 days.
 - **Pages that block us.** If we can't read a page, we can't check it, so we don't use it. We never disguise the client.
 - **Name variants.** Sources can name one company differently, such as Google and Alphabet. We don't match these, so one layoff can appear as two candidates until a reviewer notices.
@@ -564,14 +578,30 @@ The collector reads free, public files from six states:
 
 ### Discovery search
 
-`src/discover.py` sends one Claude request per run, before the other searches. It looks for layoffs of 100 or more employees, or 5% or more of the workforce, announced anywhere in the last 3 days. The morning run looks for layoffs linked to AI and at technology companies. The evening run looks at other industries and at companies outside the US.
+`src/discover.py` sends two Claude requests per run, before the other searches. It looks for layoffs of 100 or more employees, or 5% or more of the workforce, announced anywhere in the last 3 days. The morning run looks for layoffs linked to AI and at technology companies. The evening run looks at other industries and at companies outside the US.
+
+| Request | Searches | Where it looks |
+| --- | --- | --- |
+| First | 2 | Only sec.gov, the press wires and the listed outlets that let Claude's search in |
+| Second | 2 | Everywhere except social media, `NO_FETCH_DOMAINS` and `LEAD_BLOCKED_DOMAINS` |
+
+If a site on the first list refuses Claude's search, the second request gets all 4 searches and the log has the warning `discovery_domains_refused`.
+
+**A lead from any other news site must be confirmed.** The code never opens that page. It tries these in order and stops at the first that gives the number in a sentence about job cuts:
+
+1. The SEC filings that this run has already read.
+2. The company's 8-K and 6-K filings from 1 day before to 6 days after the announcement (`src/sec_lookup.py`). Claude gives the company's name, plus its full registered name and stock ticker if a page has them. One of the three must match the SEC's list exactly, apart from punctuation and endings such as Inc. If they lead to more than one company, none is used. The filing must also name the company as the news does, so a wrong ticker confirms nothing.
+3. The company page or listed outlet that Claude gave, if any.
+4. One paid search for such a page, at most 2 per run.
+
+What confirms the layoff becomes the `Layoff URL`. The lead's address goes in `Reviewer Notes`, marked as not read. If nothing confirms it, it is only counted, without a name.
 
 - **Claude's answer is only a lead.** Code fetches the page and keeps the lead only if the company name is on it, and the number is in a sentence about job cuts. A number that is not on the page is dropped.
-- **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`. [Other sites](#which-sites-count) are refused.
+- **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`. [Other sites](#which-sites-count) can only give a lead.
 - **`Scope`** comes from the words next to the number. If they don't say, it is Claude's answer. It is always flagged, and `Reviewer Notes` names the country for `Outside US`.
 - **Always check a `News` entry:** approve it only if the article credits the number to the company, a named executive or a filing. The note says so every time.
 - **Dates and numbers:** `Layoff Announced` and `Layoff Date` are both the day of the announcement, so the date is always flagged.
-- **Limits:** 10 layoffs and 4 minutes of page checks per run. A page that blocks us is only counted. The layoff can be found again, perhaps on another page, until it is 3 days old.
+- **Limits:** 10 layoffs per request, and 4 minutes of checks per run. A page that blocks us is only counted. The layoff can be found again, perhaps on another page, until it is 3 days old.
 
 ### AI evidence and the second check
 
@@ -590,6 +620,7 @@ For each layoff, `src/evidence.py` asks Haiku for one quote that links the compa
 
 ### SEC filings
 
+- **To confirm a lead,** the code also reads two of the SEC's data files, and nothing else outside the filing archive: `https://www.sec.gov/files/company_tickers.json` and `https://data.sec.gov/submissions/CIK##########.json`. They get the same User-Agent and the same limit of 5 requests per second. The first lists only companies with a ticker, by their legal names.
 - **Each day of filings is read once.** An ordinary day took about 2.5 minutes in December 2026, and a busy one about 10. That is why `pipeline.yml` may run for 150 minutes.
 - **A day is read again** if one of its layoffs is still waiting.
 - **Old layoffs are ignored:** results often repeat them, so a sentence with an earlier date or words such as "last year" doesn't count. This can also drop a new layoff.

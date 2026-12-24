@@ -2,6 +2,15 @@
 
 Project context for Claude Code. Read this before every task in this repo.
 
+## Working rules for Claude Code
+
+- Never commit, push, tag or change git history. A maintainer reviews, commits and pushes every change.
+- Never start a workflow or make a live Claude or Airtable call.
+- For anything non-trivial, propose first and wait for approval.
+- Do only the task asked. If a task needs a design decision that is not covered here, stop and ask instead of guessing.
+- Never add a dependency without asking first. Prefer the standard library.
+- When done, report the pytest counts, the file list and any manual steps.
+
 ## What this project is
 
 An open source tracker of layoffs that shows what each company itself said about AI around them, and what it had said about its people before, if there is such a statement. Every part is sourced and dated. It is maintained by Coldwire Labs. The public table shows: company, headcount, % of workforce and where the number applies, the date the layoff was announced and the date it takes effect, the link to AI with its quote, who said it and when, and, when it exists, the people-first statement, who said it, when, and the gap in weeks.
@@ -12,17 +21,13 @@ Project name: Botsourced. GitHub: `coldwire-labs/botsourced`. Public site: `http
 
 Scope at launch: worldwide, with the number as the company states it and a `Scope` for each entry; layoffs of 50+ employees or 5%+ of staff; an AI link within about 3 months of the announcement.
 
-## How to work in this repo
-
-- Do only the task asked. If a task needs a design decision that is not covered here, stop and ask instead of guessing.
-- Never add a dependency without asking first. Prefer the standard library.
-- Never run `git push`. A maintainer reviews and pushes every change.
-
 ## Architecture
 
 GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM, and the cleanup at 2:37 PM on Sundays, all New York time (`America/New_York`). Scheduled pipeline runs are real runs. `commit.yml`, `backfill.yml` and `discovery-test.yml` have no schedule. A test checks the exact cron lines. The steps:
 
-1. Collect new layoff events from official sources: SEC EDGAR (8-K Items 2.05, 2.02, 7.01 and 8.01, and 6-K, with their EX-99 press releases) and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Outside Item 2.05, a filing counts only if fixed rules find a sentence with the size of a new layoff. Each filing day is read once: a pipeline log lists finished days in `edgar_days_done`. Then `discover.py` makes one Claude web search request for layoffs anywhere of 100+ employees or 5%+ of staff announced in the last 3 days: AI-linked and tech layoffs in the morning, other industries and non-US companies in the evening. Code fetches each page and keeps the lead only if the site is allowed, and the company name and the number are on the page, in a sentence about job cuts.
+1. Collect new layoff events from official sources: SEC EDGAR (8-K Items 2.05, 2.02, 7.01 and 8.01, and 6-K, with their EX-99 press releases) and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Outside Item 2.05, a filing counts only if fixed rules find a sentence with the size of a new layoff. Each filing day is read once: a pipeline log lists finished days in `edgar_days_done`. Then `discover.py` makes two Claude web search requests for layoffs anywhere of 100+ employees or 5%+ of staff announced in the last 3 days: AI-linked and tech layoffs in the morning, other industries and non-US companies in the evening. The first searches only sec.gov, the press wires and `SEARCHABLE_OUTLETS`; the second searches everything but the blocklists. If a site refuses the first request, the second gets all 4 searches and the log has the warning `discovery_domains_refused`. Code fetches each allowed page and keeps the layoff only if the company name and the number are on the page, in a sentence about job cuts.
+   A page on any other news site is only a lead: never open it. The layoff must be confirmed, in this order: a filing read in this run; the company's 8-K or 6-K from 1 day before to 6 days after the announcement (`sec_lookup.py`); the allowed page Claude gave; one paid search, at most 2 per run. The page that confirms it is the `Layoff URL`, and the lead's URL goes in `Reviewer Notes`, marked as not read. An unconfirmed lead is only counted, with a fixed reason.
+   The SEC lookup needs an exact match, apart from punctuation and endings such as Inc, on the `company`, `legal_name` or `ticker` that Claude gave. If they lead to more than one company, none is used. The filing must also name the company as the news does, and give the number in a sentence about job cuts.
    A company's WARN notices in the 45-day window are one layoff, except for months already in `data/seen.csv`. `Employees Cut` is one state's total, so that it matches the linked page; other states go in `Reviewer Notes`. When the layoff is finished, the IDs of all its months go in `data/seen.csv`.
 2. Dedup on company + layoff month against `data/seen.csv`. The file is public, so it holds only `Candidate ID` and `First Seen`, never a name or outcome. An announcement within 3 months of an unseen 8-K or WARN notice is folded into it, and the official source stays the main one. If an earlier record of the same layoff is still `Pending`, the new source is added to its `Reviewer Notes` and no new record is made. Otherwise the lead goes on as a new layoff, flagged as a possible duplicate.
 3. For each new layoff, `evidence.py` asks Claude for one quote that links it to AI. It reads the announcement's text first, then uses at most 2 web searches. Discovery and SEC leads go before bare WARN notices. A layoff known only from WARN notices is searched only if they add up to 250+ employees over all states. A smaller one is counted as `warn_under_250` and not marked as seen, because more notices can follow. Seeds are exempt. Without a usable quote there is no entry.
@@ -53,8 +58,8 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 `discovery-test.yml` tries the discovery search on a past window of up to 4 days. It is started by hand only, with three inputs: `start`, `end` and `plan`.
 
 - **It only reads:** no Airtable secrets, artifact, commit or log file. `src/public_files.py` refuses files from this job.
-- **The company to look for is the secret `DISCOVERY_TEST_COMPANY`.** Never print it, name it in the repo or make it an input. The public log says only `control_not_returned`, `control_refused` with a fixed reason, or `control_passed`.
-- **Limit:** one request, never repeated after it may have been billed. The run fails if it cost more than $0.06. The API can't stop a request at a price, so this is checked afterwards.
+- **The company to look for is the secret `DISCOVERY_TEST_COMPANY`.** Never print it, name it in the repo or make it an input. The public log says only `control_not_returned`, `control_refused` or `control_unconfirmed` with a fixed reason, or `control_passed`.
+- **Limit:** the two discovery requests, never repeated after they may have been billed, and no paid search to confirm a lead. The run fails if they cost more than $0.06. The API can't stop a request at a price, so this is checked afterwards.
 
 ## Repo layout
 
@@ -63,7 +68,9 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 | `src/config.py` | Constants: names, limits, model IDs, field names. No secrets |
 | `src/collect_edgar.py` | 8-K and 6-K filings that announce a layoff, from the EDGAR daily index |
 | `src/collect_warn.py` | WARN notices from state files: CA, TX, IL, NC, WA, NY |
-| `src/discover.py` | Claude search for newly announced large layoffs, and the check of each page |
+| `src/discover.py` | Claude searches for newly announced large layoffs, the check of each page, and how a lead is confirmed |
+| `src/sec_lookup.py` | Finds one company's own SEC filings near a date, to confirm a lead |
+| `src/robots.py` | Reads the rules in a robots.txt file |
 | `src/common.py` | URL and company name rules shared by several modules |
 | `src/xlsx.py` | Reads cell values from untrusted XLSX files, standard library only |
 | `src/sites.py` | Which websites may support an entry |
@@ -88,9 +95,13 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 **SEC EDGAR**
 - Every request sends `User-Agent: Botsourced corrections@coldwirelabs.com`.
 - Stay under 10 requests per second. Use 5 to be safe.
+- Besides the filing archive, read only `https://www.sec.gov/files/company_tickers.json` and `https://data.sec.gov/submissions/CIK##########.json`. Never the full-text search (`efts.sec.gov`).
 
 **Websites**
 - An entry may rest only on the company's own site, sec.gov, a press-release wire, a state WARN page, or an outlet in `MAJOR_OUTLETS`. Adding an outlet needs maintainer approval.
+- Before fetching a page on a listed outlet, check its `robots.txt` for our User-Agent, or the `*` group if there is none for us, cached per run. If it disallows the path, don't fetch: the reason is "robots.txt does not allow us". If the file can't be read, don't fetch either. The company's own site, sec.gov and the press wires don't need this. Never disguise the client.
+- 17 outlets block Claude's search (Reuters, AP, the BBC (bbc.com and bbc.co.uk), The New York Times, The Wall Street Journal, the Financial Times, The Guardian, The Economist, MarketWatch, The Verge, The Globe and Mail, the Los Angeles Times, Politico, USA Today, DW and The Straits Times). Claude's API refuses a whole request that names one, so `SEARCH_BLOCKED_OUTLETS` keeps them out of the first discovery request. They stay in `MAJOR_OUTLETS` for seeds.
+- Any other news site can give a lead, but never supports an entry. Sites in `LEAD_BLOCKED_DOMAINS` (trackers, aggregators, republishers, forums, blogs) can't even do that.
 - Never fetch or search a site in `NO_FETCH_DOMAINS`. TechCrunch is there because its terms don't allow automated reading.
 
 **State WARN files**
@@ -104,9 +115,9 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 
 **Claude API**
 - Model IDs live in `config.py`. `claude-haiku-5-5` for search and extraction, and `claude-sonnet-5-6` for the second check. The second check never sees the first label.
-- Web search costs $10 per 1,000 searches. Hard caps: $0.18 per run ($11.16 in a 31-day month), 4 layoffs per run, 2 searches for the AI link and 2 for the people-first statement. $0.07 is set aside before each layoff, and $0.05 before a people-first search. The discovery search goes first and uses up to 4 searches, inside the same $0.18.
+- Web search costs $10 per 1,000 searches. Hard caps: $0.18 per run ($11.16 in a 31-day month), 4 layoffs per run, 2 searches for the AI link and 2 for the people-first statement. $0.07 is set aside before each layoff, and $0.05 before a people-first search. The discovery search goes first and uses up to 4 searches over two requests, then up to 2 to confirm leads ($0.02 set aside before each), inside the same $0.18.
 - The backfill has caps of its own, on top of these (see "Backfill"). So does the discovery test.
-- The log explains an empty discovery answer: how many pages the search returned, and Claude's own counts of the layoffs that it left out, by fixed reason. Those counts decide nothing.
+- The log explains an empty discovery answer: how many pages the searches returned, by kind of site (`results_...`), and Claude's own counts of the layoffs that it left out, by fixed reason. Those counts decide nothing.
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
 
 **Airtable**

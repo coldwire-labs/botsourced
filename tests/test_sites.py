@@ -52,3 +52,14 @@ def test_a_quote_in_the_news_needs_its_own_check() -> None:
 def test_no_outlet_is_also_forbidden() -> None:
     assert not set(config.MAJOR_OUTLETS) & {*config.NO_FETCH_DOMAINS, *config.MATCH_BLOCKED_DOMAINS}
     assert list(config.MAJOR_OUTLETS) == sorted(set(config.MAJOR_OUTLETS))
+
+
+def test_the_lists_for_the_discovery_requests_fit_together() -> None:
+    listed, blocked = set(config.MAJOR_OUTLETS), set(config.SEARCH_BLOCKED_OUTLETS)
+    assert len(blocked) == 17 and blocked < listed
+    assert set(config.SEARCHABLE_OUTLETS) == listed - blocked and len(listed) == 39
+    never = {*config.LEAD_BLOCKED_DOMAINS, *config.NO_FETCH_DOMAINS, *config.MATCH_BLOCKED_DOMAINS}
+    assert not never & (listed | set(config.COMPANY_STATEMENT_DOMAINS))
+    # These may give a lead, but can't support an entry.
+    for site in ("musicbusinessworldwide.com", "djmag.com"):
+        assert site not in listed | never

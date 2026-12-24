@@ -62,10 +62,13 @@ from src.public_files import (
     PIPELINE,
     SEARCH_JOBS,
 )
+from src.sec_lookup import SecLookup
 
 SEEN_PATH = airtable.REPO / config.SEEN_CSV
 LOGS_PATH = airtable.REPO / config.RUN_LOGS
 WARN_NOTICE = "WARN notice"
+# Starts the error for a lead that the SEC's files could not confirm, because reading them failed.
+SEC_LOOKUP_FAILED = "sec_lookup_failed"
 # The company that the discovery test looks for in Claude's answer. It must never be printed.
 TEST_COMPANY = "DISCOVERY_TEST_COMPANY"
 MAX_NOTICES_LISTED = 20
@@ -344,14 +347,23 @@ def second_source(lead: Lead) -> str:
     return f"{also_reported(lead.layoff_source)} {dates}, {size}: {lead.layoff_url}"
 
 
+def is_same_filing(main: Lead, other: Lead) -> bool:
+    """Tell whether both leads come from one SEC filing, perhaps from different documents in it."""
+    folders = {lead.layoff_url.rpartition("/")[0] for lead in (main, other)}
+    return main.is_filing_date and other.is_filing_date and len(folders) == 1
+
+
 def add_second_source(main: Lead, other: Lead) -> None:
     """Note another source for a lead, which keeps its own dates and headcount."""
+    main.notes += [note for note in other.notes if note.startswith(discover.LEAD_NOTE)]
+    main.other_in_scope |= other.is_in_scope
+    if is_same_filing(main, other):
+        return
     note = second_source(other)
     if other.layoff_announced < main.layoff_announced:
         note += " CHECK: this is earlier than Layoff Announced. The statement must be older still."
     main.notes.append(note)
     main.pages += other.pages
-    main.other_in_scope |= other.is_in_scope
 
 
 def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
@@ -463,16 +475,22 @@ def read_edgar_days(logs: Path, today: date) -> set[date]:
 
 
 def collect_leads(
-    today: date, report: Report, skip: Collection[date] = (), seen: Collection[str] = ()
+    today: date,
+    report: Report,
+    skip: Collection[date] = (),
+    seen: Collection[str] = (),
+    filings: list[Filing] | None = None,
 ) -> tuple[dict[str, Lead], dict[date, set[str]]]:
     """Read every official source. One that fails is recorded, and the others are kept.
 
-    Also returns the IDs of the layoffs found in each day of SEC filings that was read.
+    Also returns the IDs of the layoffs found in each day of SEC filings that was read. The
+    filings themselves are added to the list in filings.
     """
+    filings = [] if filings is None else filings
     leads: list[Lead] = []
     filed: dict[date, set[str]] = {}
     for name, collect in (
-        ("edgar", lambda: _collect_edgar(today, report, skip, filed)),
+        ("edgar", lambda: _collect_edgar(today, report, skip, filed, filings)),
         ("warn", lambda: _collect_warn(today, report, seen)),
     ):
         try:
@@ -484,7 +502,11 @@ def collect_leads(
 
 
 def _collect_edgar(
-    today: date, report: Report, skip: Collection[date], filed: dict[date, set[str]]
+    today: date,
+    report: Report,
+    skip: Collection[date],
+    filed: dict[date, set[str]],
+    filings: list[Filing],
 ) -> list[Lead]:
     start = today - timedelta(days=config.EDGAR_LOOKBACK_DAYS)
     found = collect_edgar.collect(start, today, skip=skip)
@@ -500,6 +522,7 @@ def _collect_edgar(
         report.warnings.append("edgar_missing_days")
     for rejection in found.rejections:
         report.detail(f"skipped {rejection.source}: {rejection.reason}")
+    filings += found.filings
     leads = edgar_leads(found.filings, report)
     filed |= {day: set() for day in found.days_read}
     for lead in leads:
@@ -539,18 +562,31 @@ def discover_leads(
     report: Report,
     start: date | None = None,
     focus: str = discover.AI_AND_TECH,
+    filings: Iterable[Filing] = (),
 ) -> list[Lead]:
     """Look for newly announced layoffs. A failure here must not lose the official sources."""
-    found = run_discovery(matcher, today, report, start, focus)
+    found = run_discovery(matcher, today, report, start, focus, filings)
     return list(merge_leads(map(announced_lead, found.found), report).values())
 
 
 def run_discovery(
-    matcher: match.Matcher, today: date, report: Report, start: date | None, focus: str
+    matcher: match.Matcher,
+    today: date,
+    report: Report,
+    start: date | None,
+    focus: str,
+    filings: Iterable[Filing] = (),
+    is_paid: bool = True,
 ) -> discover.DiscoveryResult:
-    """Make the discovery request, check its pages, and report the totals."""
+    """Make the discovery requests, check what they found, and report the totals.
+
+    The filings that this run has read can confirm a lead without asking the SEC again.
+    """
+    sec = SecLookup(read=filings)
     try:
-        found = discover.discover(matcher, today, start=start, focus=focus)
+        found = discover.discover(
+            matcher, today, start=start, focus=focus, sec=sec, is_paid=is_paid
+        )
     except Exception as error:
         report.error("discovery_crashed", error)
         return discover.DiscoveryResult()
@@ -563,10 +599,15 @@ def run_discovery(
     if found.failure:
         report.error(f"discovery_failed: {_failure_type(found.failure)}")
         report.detail(f"discovery: {found.failure}")
+    if found.sec_failure:
+        report.error(f"{SEC_LOOKUP_FAILED}: {found.sec_failure}")
     return found
 
 
 def announced_lead(item: discover.Discovery) -> Lead:
+    pages = [(item.url, item.text)] if item.text else []
+    if item.filing:
+        pages = list(item.filing.pages)
     return Lead(
         company=item.company,
         layoff_announced=item.announced_on,
@@ -576,7 +617,8 @@ def announced_lead(item: discover.Discovery) -> Lead:
         employees=item.employees,
         workforce_fraction=item.workforce_fraction,
         scope=item.scope,
-        pages=[(item.url, item.text)] if item.text else [],
+        is_filing_date=item.filing is not None,
+        pages=pages,
         notes=list(item.notes),
         is_announced=True,
     )
@@ -1018,12 +1060,15 @@ def find_candidates(
     except (OSError, ValueError, TypeError, AttributeError) as error:
         report.error("logs_unreadable", error)
         skip = set()
-    official, filed = collect_leads(today, report, skip, seen)
+    filings: list[Filing] = []
+    official, filed = collect_leads(today, report, skip, seen, filings)
     matcher = sign_in(report)
     # Each day's two runs look in different places.
     is_morning = report.started.astimezone(backfill.NEW_YORK).hour < 12
     focus = discover.AI_AND_TECH if is_morning else discover.EVERYTHING_ELSE
-    announced = discover_leads(matcher, today, report, focus=focus) if matcher else []
+    announced = (
+        discover_leads(matcher, today, report, focus=focus, filings=filings) if matcher else []
+    )
     leads = fold_discoveries(official, announced, seen)
     minimum = config.WARN_MIN_SEARCH_EMPLOYEES
     done = handle_leads(client, matcher, leads, seen, today, report, min_notice=minimum)
@@ -1348,23 +1393,26 @@ def parse_window(first: str, last: str, today: date) -> tuple[date, date]:
 
 
 def find_control(company: str, outcomes: Iterable[discover.Outcome]) -> tuple[str, str]:
-    """Return what became of the test company, and why it was refused if it was."""
+    """Return what became of the test company, and why if it was not kept."""
     wanted = name_words(company)
-    problems: list[str] = []
+    matches: list[discover.Outcome] = []
     for outcome in outcomes:
         # Claude may write the name with or without words such as Technologies.
         pairs = list(zip(wanted, name_words(outcome.company), strict=False))
         if pairs and all(a == b for a, b in pairs):
-            problems.append(outcome.problem)
-    if not problems:
+            matches.append(outcome)
+    if not matches:
         return public_files.CONTROL_NOT_RETURNED, ""
-    if "" in problems:
+    if any(not outcome.problem for outcome in matches):
         return public_files.CONTROL_PASSED, ""
-    return public_files.CONTROL_REFUSED, problems[0]
+    for outcome in matches:
+        if outcome.is_unconfirmed:
+            return public_files.CONTROL_UNCONFIRMED, outcome.problem
+    return public_files.CONTROL_REFUSED, matches[0].problem
 
 
 def run_discovery_test(report: Report, first: str, last: str, plan: str) -> None:
-    """Make one discovery request for a past window. It uses no Airtable and writes no files."""
+    """Make the discovery requests for a past window. It uses no Airtable and writes no files."""
     company = os.environ.get(TEST_COMPANY, "").strip()
     try:
         start, end = parse_window(first, last, report.started.date())
@@ -1380,13 +1428,14 @@ def run_discovery_test(report: Report, first: str, last: str, plan: str) -> None
     matcher = sign_in(report, max_dollars=limit)
     if matcher is None:
         return
-    found = run_discovery(matcher, end, report, start, plan)
+    found = run_discovery(matcher, end, report, start, plan, is_paid=False)
     if found.dollars > limit:
         report.error("discovery_test_over_limit")
     if "discovery_invalid_answer" in found.warnings:
         report.error("discovery_test_no_answer")
-    if any(not error.startswith("discovery_test_over") for error in report.errors):
-        return  # There is no answer, so it says nothing about the test company.
+    harmless = ("discovery_test_over", SEC_LOOKUP_FAILED)
+    if any(not error.startswith(harmless) for error in report.errors):
+        return  # An answer is missing, so the other says too little about the test company.
     control, reason = find_control(company, found.outcomes)
     report.values |= {"control": control, "control_reason": reason}
 
