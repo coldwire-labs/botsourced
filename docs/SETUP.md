@@ -33,6 +33,7 @@ About what each part costs:
 | Part | Cost |
 | --- | --- |
 | Discovery: 4 searches | $0.049 |
+| One [discovery test](#testing-the-discovery-search) | $0.05 |
 | A layoff with no link to AI | $0.026 |
 | The second check of one quote | $0.01 to $0.03 |
 | A layoff with an AI quote and a people-first statement | $0.10 |
@@ -43,6 +44,8 @@ About what each part costs:
 | **Seeds, worst case** | **$1.80** |
 | **Most in one month** | **$12.96** |
 
+- **Not included:** discovery tests, about $0.05 each time you start one. They are not in the logs in `logs/runs/`.
+- **WARN notices** for fewer than 250 employees cost nothing: they are not searched for (`WARN_MIN_SEARCH_EMPLOYEES`).
 - **Discovery** is one request per run that looks for newly announced layoffs. See [Discovery search](#discovery-search).
 - **The costs of the parts are estimates.** Only discovery's comes from real runs. Check the others against the `dollars` in the run logs.
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
@@ -138,6 +141,7 @@ If a field or option is missing, Airtable refuses every new candidate and every 
 | `ANTHROPIC_ORGANIZATION_ID` | GitHub repository secret |
 | `ANTHROPIC_SERVICE_ACCOUNT_ID` | GitHub repository secret |
 | `ANTHROPIC_WORKSPACE_ID` | GitHub repository secret |
+| `DISCOVERY_TEST_COMPANY` | GitHub repository secret. A company name for the [discovery test](#testing-the-discovery-search), so it doesn't need rotating |
 
 The four `ANTHROPIC_` IDs can't sign in by themselves, so they don't need rotating. They are secrets and not GitHub Actions variables because this repo's Actions logs are public, and GitHub hides secrets in logs but not variables. Add or change one with `gh secret set NAME`. The values are in the Claude Console, with the federation rule.
 
@@ -181,7 +185,7 @@ To cut off access completely, choose **Delete token** instead.
 ## 4. Repo security settings
 
 - **Ruleset on `main`:** `protect-main` blocks deleting the branch and force pushes. Requiring pull requests as well would stop the workflows from committing.
-- **Actions permissions:** read-only by default. Only the job that calls Claude gets `id-token: write`, and only `commit.yml` gets `contents: write`.
+- **Actions permissions:** read-only by default. Only a job that calls Claude gets `id-token: write`, and only `commit.yml` gets `contents: write`.
 - **Pinned actions:** every action is pinned to a full commit SHA, with its version in a comment. Dependabot proposes updates.
 - **Private vulnerability reporting:** on. `SECURITY.md` sends people there, so keep it enabled (repo Settings, under the security section).
 - **Dependabot version updates:** `.github/dependabot.yml` checks pip packages and GitHub Actions weekly and opens pull requests. Review them like any other change. Dependabot is free.
@@ -247,9 +251,10 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe requirements-dev.in
 | `export.yml` | Publishes Approved entries, withdraws Rejected ones | `data/entries.csv`, its run log |
 | `cleanup.yml` | Deletes old reviewed records from Airtable | Its run log |
 | `backfill.yml` | Checks the layoffs in the Seeds table. Started by hand only | `data/seen.csv`, its run log |
-| `commit.yml` | Called by the other four. Checks their files and commits them | |
+| `discovery-test.yml` | Tries the discovery search on past dates. Started by hand only | Nothing |
+| `commit.yml` | Called by the first four. Checks their files and commits them | |
 
-- **One at a time:** the four share a concurrency group, and waiting runs queue up.
+- **One at a time:** the first four share a concurrency group, and waiting runs queue up.
 - **How files are committed:** the first job hands its files over as an artifact. `src/public_files.py` refuses the whole artifact if it finds a link, a file that job may not change, or anything not in the exact format. Only the export may change `data/entries.csv`, and `data/seen.csv` can only grow.
 - **Conflicts:** the commit is rebased onto the latest `main` and pushed, with one retry. If `main` has a conflicting change, the job fails and nothing is pushed. Run the workflow again. A repeated pipeline run doesn't create duplicates in Airtable, but it pays for its searches again.
 - **Commits by the workflows don't start other workflows.** This is [how `GITHUB_TOKEN` works](https://docs.github.com/en/actions/concepts/security/github_token). A site deploy that runs on `push` would miss every export, so it also needs a `workflow_run` trigger on `Export`.
@@ -294,6 +299,35 @@ The schedules are on. Each one is under `on:` in its workflow file, and starts f
 - **Time zone:** GitHub reads cron times in the [`timezone`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) given, so daylight saving needs no change.
 - **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
 - **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
+
+### Testing the discovery search
+
+`discovery-test.yml` runs the discovery search on past dates, to see whether it finds a layoff that you know about. It makes one Claude request and checks the pages as usual. It has no Airtable access, saves nothing and commits nothing.
+
+1. Store the company to look for. The command asks for the name, so it stays out of your shell history. Use the short name that every article uses:
+
+   ```sh
+   gh secret set DISCOVERY_TEST_COMPANY
+   ```
+
+2. Start the test with the first and last announcement date, at most 4 days in all. `plan` is `ai_and_tech` (the morning search, and the default) or `everything_else` (the evening one):
+
+   ```sh
+   gh workflow run discovery-test.yml -f start=YYYY-MM-DD -f end=YYYY-MM-DD -f plan=ai_and_tech
+   ```
+
+3. Read `control` in the log:
+
+| `control` | Meaning |
+| --- | --- |
+| `control_passed` | Claude listed the company, and a page supported it |
+| `control_refused` | Claude listed it, but our checks refused it. `control_reason` says why |
+| `control_not_returned` | Claude did not list it. The `left_out_...` counts may show why |
+| Empty | There was no usable answer. See `errors` |
+
+- **Never name the company** in an input, a commit or an issue. The log is public.
+- **Cost:** about $0.05. The run fails with `discovery_test_over_limit` if it cost more than $0.06 (`DISCOVERY_TEST_MAX_DOLLARS`). This is checked afterwards, because the API can't stop a request at a price. The request is never repeated after it may have been billed.
+- **One test is not proof.** Claude's answers vary, and there is more news about past dates now than there was then.
 
 ### Seeds and the paused backfill
 
@@ -372,13 +406,17 @@ A state that stays down sends an email after every run until it is fixed or remo
 Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` shows how many layoffs reached each step and `reasons` says why some stopped.
 
 - **`waiting`** is how many new layoffs were not finished, because of the caps or a failure. They are tried again until they leave the look-back window: 3 days for discovery, 7 for SEC filings, 45 for WARN notices.
+- **`searched_sec`, `searched_discovery`, `searched_warn`** count the layoffs that an AI evidence search was made for, by main source.
+- **`warn_under_250`** counts new layoffs that were not searched for, because WARN notices are the only source and add up to fewer than 250 employees over all states. They are not in `waiting`, and not marked as seen: they are counted again in each run, and searched for once more notices or an announcement come.
+- **`discovery_results`** is how many different pages the search returned, and `discovery_results_listed` how many were on a listed outlet or press wire. A company's own site is not in the second number.
+- **`left_out_...`** is Claude's own count of the layoffs that it saw and did not list, by reason. Treat it as a guide: code can't check it.
 - **`discovery_...`** counts what became of Claude's leads: `found` in its answer, `invalid`, `refused` because the page didn't support them, `unreachable`, `unchecked`, and `leads` that passed.
 - **`merged_into_pending`** counts new layoffs that were added to a record already waiting for review.
 - **`ai_quotes_found`, `no_ai_quote`** count the results of the AI evidence search.
 - **`second_check_confirmed`, `..._lowered`, `..._rejected`, `..._unusable`** count the second check's answers, for both kinds of quote.
 - **`verified`, `needs_review`, `failed`, `unreachable`** count page checks, also for both kinds.
 - **`edgar_days_done`** lists the days of SEC filings that need no more work. The next runs skip them.
-- **Search order:** layoffs whose announcement mentions AI first, then newly announced ones, then those that give only a percentage, then the largest. A WARN notice with no other source comes last, because notices don't give a reason.
+- **Search order:** layoffs whose announcement mentions AI first, then newly announced ones, then those that give only a percentage, then the largest. A WARN notice with no other source comes after every SEC filing and announcement, because notices don't give a reason.
 - **`edgar_no_clear_headcount`** counts Item 2.05 filings skipped because their text has no single clear headcount or percentage.
 - **To see names,** do a dry run on your own computer.
 
@@ -438,6 +476,7 @@ The site shows what companies said. It never says that AI caused a layoff.
 - **Quotes behind a paywall, in a PDF or in a video.** Code can't read them, so they are not used.
 - **Older layoffs.** A web search finds recent news better than old news, and old pages can be gone.
 - **Small layoffs outside the US and the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
+- **Layoffs of under 250 people that only a WARN notice shows.** We don't search for a link to AI for them.
 - **California layoffs, while its site blocks us,** unless an SEC filing or the discovery search finds them.
 - **Layoffs that the search doesn't surface.** A web search doesn't return everything, and it only looks back 3 days.
 - **Pages that block us.** If we can't read a page, we can't check it, so we don't use it. We never disguise the client.
@@ -564,7 +603,9 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 | Both are new in the same run | The 8-K or WARN notice is the main source. The announcement goes in its `Reviewer Notes`, with a CHECK if it is older than `Layoff Announced` |
 | The earlier record is still `Pending` | The new source is added to its `Reviewer Notes`. Nothing else in the record changes, and no new record is made |
 | The earlier record was reviewed, or none was made | The new one goes on as its own candidate, flagged as a possible duplicate |
-| Two WARN notices, or two 8-Ks, in different months | They stay separate and are flagged, because they can be two layoffs |
+| Several WARN notices of one company, all new | They become one layoff, even if they are in different months. `Employees Cut` is the total of the state with the most employees, and `Reviewer Notes` lists the months and the other states |
+| A WARN notice, after one for an earlier month was handled | It stays separate and is flagged, because it can be a second layoff |
+| Two 8-Ks in different months | The same |
 
 - **If a note joins two layoffs that are really separate,** add the second one to Airtable by hand. The pipeline has marked it as seen.
 - **A dry run can't look in Airtable,** so it searches these layoffs as new ones.

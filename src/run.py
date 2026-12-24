@@ -4,6 +4,7 @@
     python -m src.run export
     python -m src.run cleanup
     python -m src.run backfill weeks|seeds
+    python -m src.run discovery-test --plan ai_and_tech 2026-12-01 2026-12-03
 
 The repo is public, and so are its run logs and the output of its GitHub Actions. Both get
 totals and fixed reasons only, never the name or text of an unpublished candidate. Those are
@@ -53,11 +54,20 @@ from src.collect_edgar import Filing
 from src.collect_warn import SOURCE_NOTES, Notice, is_known_block
 from src.common import name_words
 from src.headcount import choose_scope, read_headcount
-from src.public_files import BACKFILL, CLEANUP, EXPORT, PIPELINE, SEARCH_JOBS
+from src.public_files import (
+    BACKFILL,
+    CLEANUP,
+    DISCOVERY_TEST,
+    EXPORT,
+    PIPELINE,
+    SEARCH_JOBS,
+)
 
 SEEN_PATH = airtable.REPO / config.SEEN_CSV
 LOGS_PATH = airtable.REPO / config.RUN_LOGS
 WARN_NOTICE = "WARN notice"
+# The company that the discovery test looks for in Claude's answer. It must never be printed.
+TEST_COMPANY = "DISCOVERY_TEST_COMPANY"
 MAX_NOTICES_LISTED = 20
 # How much text a second source may add to a record that waits for review.
 MAX_ADDED_NOTES = 1_500
@@ -66,7 +76,7 @@ FAILURE = re.compile(r"([A-Za-z]+)(?: \(HTTP ([0-9]{3})\))?(?=:|$)")
 
 @dataclass
 class Lead:
-    """One company's layoff in one month, from an official source or an announcement."""
+    """One company's layoff, from an official source or an announcement."""
 
     company: str
     layoff_announced: date
@@ -85,8 +95,13 @@ class Lead:
     is_announced: bool = False
     # Another source for the same layoff is big enough.
     other_in_scope: bool = False
-    # Candidate IDs of announcements that were folded into this lead.
+    # Candidate IDs that are finished when this lead is: those of the other months of a group of
+    # WARN notices, and of other sources that were folded into this lead.
     other_ids: list[str] = field(default_factory=list)
+    # A day in each other month of a group of WARN notices.
+    other_days: list[date] = field(default_factory=list)
+    # The employees in the WARN notices of every state. Only for the 250 rule.
+    notice_total: int = 0
 
     @property
     def candidate_id(self) -> str:
@@ -106,6 +121,13 @@ class Lead:
     def is_only_a_notice(self) -> bool:
         """Tell whether a WARN notice is all there is. Notices don't give a reason."""
         return self.layoff_source == WARN_NOTICE and not self.is_announced
+
+    @property
+    def source_count(self) -> str:
+        """Return the name of the count, in the run log, of searches for this kind of source."""
+        if self.is_from_discovery:
+            return "searched_discovery"
+        return "searched_warn" if self.layoff_source == WARN_NOTICE else "searched_sec"
 
     @property
     def is_in_scope(self) -> bool:
@@ -128,6 +150,9 @@ class Report:
         self.reasons: Counter[str] = Counter()
         self.values: dict[str, Any] = {name: 0 for name in public_files.JOB_KEYS[job]}
         self.job = job
+        if job == DISCOVERY_TEST:
+            texts = ("plan", "window_start", "window_end", "control", "control_reason")
+            self.values |= dict.fromkeys(texts, "")
         if job in SEARCH_JOBS:
             self.values["dollars"] = f"{Decimal(0):.4f}"
         if job == PIPELINE:
@@ -157,7 +182,9 @@ class Report:
             "warnings": self.warnings,
         } | self.values
         if self.job in SEARCH_JOBS:
-            log["counts"] = {name: self.counts[name] for name in public_files.COUNTS}
+            log["counts"] = {
+                name: self.counts[name] for name in public_files.count_names(self.job)
+            }
             log["reasons"] = dict(sorted(self.reasons.items()))
         return log
 
@@ -165,12 +192,13 @@ class Report:
 # --- Layoffs ---
 
 
-def month_key(company: str, day: date) -> tuple[tuple[str, ...], int, int]:
-    return name_words(company), day.year, day.month
+def warn_leads(
+    notices: Iterable[Notice], seen: Collection[str] = (), by_month: bool = False
+) -> list[Lead]:
+    """Combine each company's notices into one layoff.
 
-
-def warn_leads(notices: Iterable[Notice]) -> list[Lead]:
-    """Combine each company's notices for a month into one layoff.
+    A month that was already handled stays on its own, so that it can't hide a later layoff.
+    With by_month, as for a seed, every month does.
 
     The headcount is the total from one state's page, so that it matches the page linked. If
     several states have notices, that is the one with the most employees.
@@ -178,7 +206,9 @@ def warn_leads(notices: Iterable[Notice]) -> list[Lead]:
     groups: defaultdict[Any, defaultdict[str, list[Notice]]]
     groups = defaultdict(lambda: defaultdict(list))
     for notice in notices:
-        pages = groups[month_key(notice.company, notice.layoff_date)]
+        words, day = name_words(notice.company), notice.layoff_date
+        is_alone = by_month or (words and airtable.candidate_id(notice.company, day) in seen)
+        pages = groups[words, (day.year, day.month) if is_alone else None]
         pages[notice.source_url].append(notice)
     return [_warn_lead(list(pages.values())) for pages in groups.values()]
 
@@ -199,6 +229,19 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
             f"CHECK: Employees Cut adds up {len(chosen)} notices from this state, and Layoff "
             "Announced and Layoff Date are the earliest. Make sure none of them replaces another."
         )
+    # The earliest day in each month, over all states.
+    days = {
+        (day.year, day.month): day
+        for day in sorted((n.layoff_date for page in pages for n in page), reverse=True)
+    }
+    if len(days) > 1:
+        months = ", ".join(f"{day:%Y-%m}" for day in sorted(days.values()))
+        notes.append(f"CHECK: these notices have layoff dates in {months}. Is it one layoff?")
+    other_days = sorted(
+        day
+        for month, day in days.items()
+        if month != (first.layoff_date.year, first.layoff_date.month)
+    )
     # Prefer the notice itself to a page that lists many. The page is in the first note.
     pdf_url = next((notice.pdf_url for notice in chosen if notice.pdf_url), "")
     if pdf_url and len(chosen) > 1:
@@ -208,7 +251,7 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
         notes.append(f"- and {left} more notices")
     for page in others:
         notes.append(
-            f"CHECK: {page[0].state} also has notices for {_total(page)} employees that month, "
+            f"CHECK: {page[0].state} also has notices for {_total(page)} employees, "
             f"which are not in Employees Cut: {page[0].source_url}"
         )
     return Lead(
@@ -219,6 +262,14 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
         layoff_source=WARN_NOTICE,
         employees=_total(chosen),
         notes=notes,
+        # A name without words has no ID, and merge_leads() drops it.
+        other_ids=[
+            airtable.candidate_id(first.company, day)
+            for day in other_days
+            if name_words(first.company)
+        ],
+        other_days=other_days,
+        notice_total=sum(map(_total, pages)),
     )
 
 
@@ -304,16 +355,27 @@ def add_second_source(main: Lead, other: Lead) -> None:
 
 
 def merge_leads(leads: Iterable[Lead], report: Report) -> dict[str, Lead]:
-    """Return one lead for each Candidate ID. The first one wins, and mentions the others."""
+    """Return one lead for each layoff, by Candidate ID. The first wins, and mentions the others.
+
+    A group of WARN notices can have several IDs. Sharing one of them is enough.
+    """
     merged: dict[str, Lead] = {}
+    owners: dict[str, Lead] = {}
     for lead in leads:
         try:
-            first = merged.setdefault(lead.candidate_id, lead)
+            ids = [lead.candidate_id, *lead.other_ids]
         except InvalidRecordError:
             report.counts["unusable_company_names"] += 1
             continue
-        if first is not lead:
+        first = next((owners[i] for i in ids if i in owners), None)
+        if first is None:
+            merged[lead.candidate_id] = first = lead
+        else:
             add_second_source(first, lead)
+            first.other_ids += [i for i in ids if i not in owners]
+            first.other_days += [lead.layoff_date, *lead.other_days]
+        for identifier in ids:
+            owners.setdefault(identifier, first)
     return merged
 
 
@@ -322,11 +384,14 @@ def nearby_ids(lead: Lead) -> list[tuple[date, str]]:
 
     An announcement often comes months before the date in a WARN notice.
     """
-    month = lead.layoff_date.year * 12 + lead.layoff_date.month - 1
-    offsets = [
-        sign * distance for distance in range(1, config.DUPLICATE_MONTHS + 1) for sign in (-1, 1)
+    months = [day.year * 12 + day.month - 1 for day in (lead.layoff_date, *lead.other_days)]
+    near = [
+        month + sign * distance
+        for distance in range(1, config.DUPLICATE_MONTHS + 1)
+        for month in months
+        for sign in (-1, 1)
     ]
-    days = [date((month + offset) // 12, (month + offset) % 12 + 1, 1) for offset in offsets]
+    days = [date(n // 12, n % 12 + 1, 1) for n in dict.fromkeys(near) if n not in months]
     return [(day, airtable.candidate_id(lead.company, day)) for day in days]
 
 
@@ -340,13 +405,15 @@ def fold_discoveries(
     """
     known = set(seen)
     separate: list[Lead] = []
+    # A lead's own ID comes before one that it only shares.
+    owners = {i: lead for lead in official.values() for i in lead.other_ids} | official
     for lead in discoveries:
         ids = [lead.candidate_id, *(identifier for _, identifier in nearby_ids(lead))]
-        match_id = next((i for i in ids if i in official and i not in known), None)
-        if match_id is None:
+        found = (owners[i] for i in ids if i in owners and i not in known)
+        main = next((lead for lead in found if lead.candidate_id not in known), None)
+        if main is None:
             separate.append(lead)
             continue
-        main = official[match_id]
         main.is_announced = True
         add_second_source(main, lead)
         main.other_ids.append(lead.candidate_id)
@@ -396,7 +463,7 @@ def read_edgar_days(logs: Path, today: date) -> set[date]:
 
 
 def collect_leads(
-    today: date, report: Report, skip: Collection[date] = ()
+    today: date, report: Report, skip: Collection[date] = (), seen: Collection[str] = ()
 ) -> tuple[dict[str, Lead], dict[date, set[str]]]:
     """Read every official source. One that fails is recorded, and the others are kept.
 
@@ -406,7 +473,7 @@ def collect_leads(
     filed: dict[date, set[str]] = {}
     for name, collect in (
         ("edgar", lambda: _collect_edgar(today, report, skip, filed)),
-        ("warn", lambda: _collect_warn(today, report)),
+        ("warn", lambda: _collect_warn(today, report, seen)),
     ):
         try:
             leads += collect()
@@ -442,9 +509,9 @@ def _collect_edgar(
     return leads
 
 
-def _collect_warn(today: date, report: Report) -> list[Lead]:
+def _collect_warn(today: date, report: Report, seen: Collection[str]) -> list[Lead]:
     start = today - timedelta(days=config.WARN_LOOKBACK_DAYS)
-    return warn_leads(read_notices(start, today, report))
+    return warn_leads(read_notices(start, today, report), seen)
 
 
 def read_notices(start: date, end: date, report: Report) -> list[Notice]:
@@ -474,11 +541,19 @@ def discover_leads(
     focus: str = discover.AI_AND_TECH,
 ) -> list[Lead]:
     """Look for newly announced layoffs. A failure here must not lose the official sources."""
+    found = run_discovery(matcher, today, report, start, focus)
+    return list(merge_leads(map(announced_lead, found.found), report).values())
+
+
+def run_discovery(
+    matcher: match.Matcher, today: date, report: Report, start: date | None, focus: str
+) -> discover.DiscoveryResult:
+    """Make the discovery request, check its pages, and report the totals."""
     try:
         found = discover.discover(matcher, today, start=start, focus=focus)
     except Exception as error:
         report.error("discovery_crashed", error)
-        return []
+        return discover.DiscoveryResult()
     add_usage(report, found)
     report.counts.update(found.counts)
     report.reasons.update(found.reasons)
@@ -488,7 +563,7 @@ def discover_leads(
     if found.failure:
         report.error(f"discovery_failed: {_failure_type(found.failure)}")
         report.detail(f"discovery: {found.failure}")
-    return list(merge_leads(map(announced_lead, found.found), report).values())
+    return found
 
 
 def announced_lead(item: discover.Discovery) -> Lead:
@@ -571,6 +646,7 @@ def research_leads(
     for lead in leads[:max_leads]:
         if matcher is None or not matcher.has_room(config.MATCH_RESERVE_DOLLARS):
             break
+        report.counts[lead.source_count] += 1
         try:
             candidates.append(research(matcher, lead, report))
         except Settled as reason:
@@ -942,14 +1018,15 @@ def find_candidates(
     except (OSError, ValueError, TypeError, AttributeError) as error:
         report.error("logs_unreadable", error)
         skip = set()
-    official, filed = collect_leads(today, report, skip)
+    official, filed = collect_leads(today, report, skip, seen)
     matcher = sign_in(report)
     # Each day's two runs look in different places.
     is_morning = report.started.astimezone(backfill.NEW_YORK).hour < 12
     focus = discover.AI_AND_TECH if is_morning else discover.EVERYTHING_ELSE
     announced = discover_leads(matcher, today, report, focus=focus) if matcher else []
     leads = fold_discoveries(official, announced, seen)
-    done = handle_leads(client, matcher, leads, seen, today, report)
+    minimum = config.WARN_MIN_SEARCH_EMPLOYEES
+    done = handle_leads(client, matcher, leads, seen, today, report, min_notice=minimum)
     settled = seen.keys() | done.keys()
     report.values["edgar_days_done"] = [f"{day}" for day in sorted(filed) if filed[day] <= settled]
     return sorted(done)
@@ -963,14 +1040,22 @@ def handle_leads(
     today: date,
     report: Report,
     max_leads: int = config.MATCH_MAX_COMPANIES_PER_RUN,
+    min_notice: int = 0,
 ) -> dict[str, str]:
-    """Take layoffs from dedup to review. Return each new ID that needs no more work, and why."""
+    """Take layoffs from dedup to review. Return each new ID that needs no more work, and why.
+
+    A layoff known only from WARN notices for fewer than min_notice employees is not searched
+    for. It is not marked as seen either, because more notices or an announcement may follow.
+    """
     new = choose_new(leads, seen, report)
     merged: set[str] = set()
     if client:
         in_scope = [lead for lead in leads if lead.is_in_scope]
         merged, held = merge_into_pending(in_scope, new, seen, client, report)
         new = [lead for lead in new if lead.candidate_id not in merged | held]
+    large = [x for x in new if not x.is_only_a_notice or x.notice_total >= min_notice]
+    report.counts["warn_under_250"] = len(new) - len(large)
+    new = large
     note_possible_duplicates(new, seen)
     # Anything not settled, such as after a failed request, is tried again in the next run.
     candidates, settled = research_leads(matcher, new, max_leads, report)
@@ -1225,12 +1310,13 @@ def _seed_warn_lead(seed: backfill.Seed, notices: Iterable[Notice]) -> Lead | No
     if not backfill.is_government(seed.url):
         return None
     words = name_words(seed.company)
-    leads = warn_leads(
+    near = [
         notice
         for notice in notices
         if name_words(notice.company) == words
         and backfill.near(seed.announced_on, notice.notice_dates)
-    )
+    ]
+    leads = warn_leads(near, by_month=True)
     if not leads:
         return None
     lead = max(leads, key=lambda item: item.employees or 0)
@@ -1239,6 +1325,70 @@ def _seed_warn_lead(seed: backfill.Seed, notices: Iterable[Notice]) -> Lead | No
     if len(leads) > 1:
         lead.notes.append("CHECK: this company also has notices for layoffs in other months.")
     return lead
+
+
+# --- The discovery test ---
+
+
+def parse_window(first: str, last: str, today: date) -> tuple[date, date]:
+    """Return the days to search. Raises ValueError with a fixed text that is safe to log."""
+    if not all(match.ISO_DATE.fullmatch(value) for value in (first, last)):
+        raise ValueError("a date is not YYYY-MM-DD")
+    try:
+        start, end = date.fromisoformat(first), date.fromisoformat(last)
+    except ValueError:
+        raise ValueError("a date does not exist") from None
+    if start > end:
+        raise ValueError("the start date is after the end date")
+    if end > today:
+        raise ValueError("the end date is in the future")
+    if (end - start).days >= config.DISCOVERY_TEST_MAX_DAYS:
+        raise ValueError(f"the window is over {config.DISCOVERY_TEST_MAX_DAYS} days")
+    return start, end
+
+
+def find_control(company: str, outcomes: Iterable[discover.Outcome]) -> tuple[str, str]:
+    """Return what became of the test company, and why it was refused if it was."""
+    wanted = name_words(company)
+    problems: list[str] = []
+    for outcome in outcomes:
+        # Claude may write the name with or without words such as Technologies.
+        pairs = list(zip(wanted, name_words(outcome.company), strict=False))
+        if pairs and all(a == b for a, b in pairs):
+            problems.append(outcome.problem)
+    if not problems:
+        return public_files.CONTROL_NOT_RETURNED, ""
+    if "" in problems:
+        return public_files.CONTROL_PASSED, ""
+    return public_files.CONTROL_REFUSED, problems[0]
+
+
+def run_discovery_test(report: Report, first: str, last: str, plan: str) -> None:
+    """Make one discovery request for a past window. It uses no Airtable and writes no files."""
+    company = os.environ.get(TEST_COMPANY, "").strip()
+    try:
+        start, end = parse_window(first, last, report.started.date())
+        if not name_words(company):
+            raise ValueError(f"{TEST_COMPANY} is not set")
+        match.check_credentials()
+    except (ValueError, match.MatchError) as error:
+        report.error("setup_failed", error)
+        report.reasons[f"setup: {error}"] += 1
+        return
+    report.values |= {"plan": plan, "window_start": f"{start}", "window_end": f"{end}"}
+    limit = config.DISCOVERY_TEST_MAX_DOLLARS
+    matcher = sign_in(report, max_dollars=limit)
+    if matcher is None:
+        return
+    found = run_discovery(matcher, end, report, start, plan)
+    if found.dollars > limit:
+        report.error("discovery_test_over_limit")
+    if "discovery_invalid_answer" in found.warnings:
+        report.error("discovery_test_no_answer")
+    if any(not error.startswith("discovery_test_over") for error in report.errors):
+        return  # There is no answer, so it says nothing about the test company.
+    control, reason = find_control(company, found.outcomes)
+    report.values |= {"control": control, "control_reason": reason}
 
 
 # --- The other jobs ---
@@ -1319,6 +1469,10 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
     commands.add_parser(EXPORT)
     commands.add_parser(CLEANUP)
     commands.add_parser(BACKFILL).add_argument("mode", choices=backfill.MODES)
+    test = commands.add_parser(DISCOVERY_TEST)
+    test.add_argument("start", help="first announcement date, YYYY-MM-DD")
+    test.add_argument("end", help="last announcement date, YYYY-MM-DD")
+    test.add_argument("--plan", choices=public_files.PLANS, default=discover.AI_AND_TECH)
     options = parser.parse_args(arguments)
     dry_run = getattr(options, "dry_run", False)
     jobs: dict[str, Callable[[Report], None]] = {
@@ -1326,6 +1480,9 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
         EXPORT: run_export,
         CLEANUP: run_cleanup,
         BACKFILL: lambda report: run_backfill(report, options.mode, logs),
+        DISCOVERY_TEST: lambda report: run_discovery_test(
+            report, options.start, options.end, options.plan
+        ),
     }
     report = Report(options.job, datetime.now(UTC))
     try:
@@ -1336,7 +1493,7 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
         print(f"crashed at {Path(frame.filename).name}:{frame.lineno}", file=sys.stderr)
         if report.is_private:
             traceback.print_exc()
-    return finish(report, not dry_run, logs)
+    return finish(report, not dry_run and options.job != DISCOVERY_TEST, logs)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ CA_PAGE = "https://edd.ca.gov/warn"
 NEWS_URL = "https://www.reuters.com/a"
 
 
-def notice(company: str = "Acme Rockets Inc", employees: int = 120, **changes: Any) -> Notice:
+def notice(company: str = "Acme Rockets Inc", employees: int = 300, **changes: Any) -> Notice:
     base = Notice(
         company=company,
         state="CA",
@@ -160,7 +160,7 @@ def test_creates_a_pending_candidate_then_marks_it_seen(world: World) -> None:
     assert world.calls == ["edgar", "warn", "discovery", *RESEARCH]
     (row,) = world.rows()
     assert row["Status"] == "Pending"
-    assert row["Employees Cut"] == 120
+    assert row["Employees Cut"] == 300
     assert row["Layoff Source"] == "WARN notice"
     assert (row["Scope"], row["AI Link"], row["AI Quote"]) == ("US", "AI cited", AI_QUOTE)
     assert row["Statement Quote"] == QUOTE
@@ -389,7 +389,7 @@ def test_claude_sign_in_failure_exits_1_and_nothing_is_seen(
 def test_a_failed_request_waits_and_a_final_one_stops_the_run(
     error: Exception, logged: str, tried: int, world: World
 ) -> None:
-    world.warn.notices = [notice("Large Co", 900), notice("Small Co", 60)]
+    world.warn.notices = [notice("Large Co", 900), notice("Small Co", 260)]
     world.claude.ai = lambda event: error
     assert go(world) == 1
     log = world.log()
@@ -588,7 +588,7 @@ def test_an_unsafe_log_is_not_written_or_shown(
     monkeypatch.setattr(
         run,
         "collect_leads",
-        lambda day, report, skip: report.warnings.append("a\nb") or ({}, {}),
+        lambda day, report, skip, seen: report.warnings.append("a\nb") or ({}, {}),
     )
     assert go(world) == 1
     assert list(world.logs.iterdir()) == []
@@ -645,7 +645,7 @@ def test_a_washington_pdf_is_the_layoff_url_and_the_page_is_noted() -> None:
     text = "\n".join(lead.notes)
     assert collect_warn.WA_PAGE in text and "shows only the newest notices" in text
     assert lead.notes[-1] == (
-        f"- Notice received {TODAY}: 120 employees, layoff date {LAYOFF_DAY}; "
+        f"- Notice received {TODAY}: 300 employees, layoff date {LAYOFF_DAY}; "
         f"location: Everett; type: Layoff, Permanent; PDF: {PDF}"
     )
 
@@ -659,7 +659,7 @@ def test_washington_without_a_pdf_keeps_the_page() -> None:
 def test_one_pdf_of_several_notices_is_flagged() -> None:
     other = f"{PDF}&download=1"
     (lead,) = run.warn_leads([washington(), washington(employees=40, pdf_url=other)])
-    assert (lead.layoff_url, lead.employees) == (PDF, 160)
+    assert (lead.layoff_url, lead.employees) == (PDF, 340)
     text = "\n".join(lead.notes)
     assert "CHECK: Layoff URL is one of these notices" in text and other in text
 
@@ -688,18 +688,114 @@ def test_the_state_with_the_most_employees_is_used() -> None:
     texas = notice(employees=500, state="TX", source_url="https://www.twc.texas.gov/warn")
     (lead,) = run.warn_leads([notice(), texas])
     assert (lead.employees, lead.layoff_url) == (500, texas.source_url)
-    assert any("CA also has notices for 120 employees" in note for note in lead.notes)
+    assert any("CA also has notices for 300 employees" in note for note in lead.notes)
 
 
-def test_months_are_separate_layoffs_and_flagged_as_possible_duplicates() -> None:
-    leads = run.warn_leads(
-        notice(layoff_date=day) for day in (date(2026, 12, 9), date(2027, 1, 9), date(2027, 9, 9))
+DAYS = (date(2026, 12, 9), date(2027, 1, 9), date(2027, 9, 9))
+
+
+def test_a_companys_notices_in_several_months_are_one_layoff() -> None:
+    (lead,) = run.warn_leads(notice(layoff_date=day) for day in reversed(DAYS))
+    assert (lead.employees, lead.notice_total, lead.layoff_date) == (900, 900, DAYS[0])
+    assert lead.other_ids == [lead_id("Acme Rockets", day) for day in DAYS[1:]]
+    text = "\n".join(lead.notes)
+    assert "layoff dates in 2026-12, 2027-01, 2027-09. Is it one layoff?" in text
+    # Its own months are not possible duplicates, but those next to any of them are.
+    seen = [lead_id("Acme Rockets", date(2027, month, 1)) for month in (1, 11)]
+    run.note_possible_duplicates([lead], seen)
+    assert [note for note in lead.notes if "possible duplicate" in note] == [
+        "CHECK: possible duplicate. This company was also seen for 2027-11."
+    ]
+
+
+def test_a_month_that_was_already_handled_stays_separate() -> None:
+    seen = [lead_id("Acme Rockets", DAYS[0])]
+    leads = run.warn_leads([notice(layoff_date=day) for day in DAYS], seen)
+    assert [(lead.layoff_date, lead.employees) for lead in leads] == [
+        (DAYS[0], 300),
+        (DAYS[1], 600),
+    ]
+
+
+def test_a_seed_still_looks_at_one_month() -> None:
+    leads = run.warn_leads([notice(layoff_date=day) for day in DAYS], by_month=True)
+    assert [lead.employees for lead in leads] == [300, 300, 300]
+    assert all(lead.other_ids == [] for lead in leads)
+
+
+def test_all_states_count_for_the_total_but_not_for_employees_cut() -> None:
+    texas = notice(
+        employees=100, state="TX", source_url="https://www.twc.texas.gov/w", layoff_date=DAYS[1]
     )
-    merged = run.merge_leads(leads, report())
-    assert len(merged) == 3
-    run.note_possible_duplicates(merged.values(), [])
-    flagged = [lead.layoff_date for lead in leads if "possible duplicate" in lead.notes[-1]]
-    assert flagged == [date(2026, 12, 9), date(2027, 1, 9)]
+    (lead,) = run.warn_leads([notice(employees=160, layoff_date=DAYS[0]), texas])
+    assert (lead.employees, lead.notice_total, lead.layoff_url) == (160, 260, CA_PAGE)
+    assert lead.other_ids == [lead_id("Acme Rockets", DAYS[1])]
+    assert any("TX also has notices for 100 employees, which are not in" in n for n in lead.notes)
+
+
+@pytest.mark.parametrize(("employees", "searched"), [(124, False), (125, True)])
+def test_only_notices_for_250_people_are_searched_for(
+    employees: int, searched: bool, world: World
+) -> None:
+    texas = notice(employees=125, state="TX", source_url="https://www.twc.texas.gov/w")
+    world.warn.notices = [notice(employees=employees), texas]
+    assert go(world) == 0
+    counts = world.log()["counts"]
+    assert bool(world.claude.searched) is searched
+    assert (counts["searched_warn"], counts["warn_under_250"]) == (searched, not searched)
+    assert counts["waiting"] == 0
+    # A small one is not marked as seen, so that it is searched for once more notices come.
+    assert len(world.seen_ids()) == searched
+
+
+def test_every_month_of_a_group_is_finished_together(world: World) -> None:
+    months = [TODAY, TODAY + timedelta(days=60)]
+    world.warn.notices = [notice(employees=150, layoff_date=day) for day in months]
+    assert go(world) == 0
+    assert world.claude.searched == ["Acme Rockets Inc"]
+    assert world.seen_ids() == {lead_id("Acme Rockets", day) for day in months}
+    clear_logs(world)
+    # A new notice for a later month is a layoff of its own.
+    world.warn.notices.append(notice(employees=280, layoff_date=TODAY + timedelta(days=120)))
+    assert go(world) == 0
+    assert len(world.claude.searched) == 2 and len(world.rows()) == 2
+    assert world.rows()[1]["Employees Cut"] == 280
+
+
+def test_a_small_notice_is_searched_for_if_there_is_also_an_announcement_or_filing(
+    world: World,
+) -> None:
+    world.warn.notices = [notice(employees=60), notice("Beta Boats", 60, layoff_date=TODAY)]
+    world.edgar.filings = [filing("Beta Boats Corp")]
+    world.discovery.found = [announced()]
+    assert go(world) == 0
+    counts = world.log()["counts"]
+    assert counts["warn_under_250"] == 0
+    assert (counts["searched_sec"], counts["searched_warn"]) == (1, 1)
+
+
+def test_a_filing_joins_a_group_that_has_its_month_and_not_only_the_first() -> None:
+    days = [TODAY - timedelta(days=40), TODAY]
+    group = run.warn_leads([notice("Beta Boats", layoff_date=day) for day in days])
+    leads = [*run.edgar_leads([filing()], report()), *group]
+    (lead,) = run.merge_leads(leads, report()).values()
+    assert (lead.layoff_source, lead.employees) == ("SEC 8-K", 300)
+    assert lead.other_ids == [lead_id("Beta Boats", days[0])]
+
+
+def test_an_announcement_joins_a_group_by_any_of_its_months() -> None:
+    days = [TODAY - timedelta(days=200), TODAY]
+    official = run.merge_leads(run.warn_leads([notice(layoff_date=d) for d in days]), report())
+    (lead,) = run.fold_discoveries(official, [run.announced_lead(announced())], [])
+    assert lead.is_announced and lead.layoff_source == "WARN notice"
+
+
+def test_small_notices_are_still_added_to_a_pending_record(world: World) -> None:
+    key = pending(world, month(-1))
+    world.warn.notices = [notice(employees=60, layoff_date=TODAY)]
+    assert go(world) == 0
+    assert "WARN notice" in world.airtable.rows[key]["fields"][config.FIELD_NOTES]
+    assert world.log()["counts"]["warn_under_250"] == 0
 
 
 def test_a_seen_layoff_in_a_nearby_month_is_flagged() -> None:
@@ -877,7 +973,12 @@ def test_search_order(world: World) -> None:
     assert go(world) == 0
     # A mention of AI comes first, and bare notices come last. Four fit in one run.
     assert world.claude.searched == ["Robot Co", "Announced Co", "Percent Co", "Large Co"]
-    assert world.log()["counts"]["too_small"] == 1
+    counts = world.log()["counts"]
+    assert counts["too_small"] == 1
+    # Small Co has 60 people. Discovery and SEC filings went before every bare notice.
+    assert counts["warn_under_250"] == 1 and counts["waiting"] == 0
+    sources = ("searched_sec", "searched_discovery", "searched_warn")
+    assert [counts[name] for name in sources] == [2, 1, 1]
 
 
 def test_a_company_without_a_usable_name_is_skipped() -> None:

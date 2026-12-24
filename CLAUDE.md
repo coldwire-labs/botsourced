@@ -20,11 +20,12 @@ Scope at launch: worldwide, with the number as the company states it and a `Scop
 
 ## Architecture
 
-GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM, and the cleanup at 2:37 PM on Sundays, all New York time (`America/New_York`). Scheduled pipeline runs are real runs. `commit.yml` has no schedule. A test checks the exact cron lines. The steps:
+GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM, and the cleanup at 2:37 PM on Sundays, all New York time (`America/New_York`). Scheduled pipeline runs are real runs. `commit.yml`, `backfill.yml` and `discovery-test.yml` have no schedule. A test checks the exact cron lines. The steps:
 
 1. Collect new layoff events from official sources: SEC EDGAR (8-K Items 2.05, 2.02, 7.01 and 8.01, and 6-K, with their EX-99 press releases) and WARN notices (state files for CA, TX, IL, NC, WA and NY, read with the standard library). Outside Item 2.05, a filing counts only if fixed rules find a sentence with the size of a new layoff. Each filing day is read once: a pipeline log lists finished days in `edgar_days_done`. Then `discover.py` makes one Claude web search request for layoffs anywhere of 100+ employees or 5%+ of staff announced in the last 3 days: AI-linked and tech layoffs in the morning, other industries and non-US companies in the evening. Code fetches each page and keeps the lead only if the site is allowed, and the company name and the number are on the page, in a sentence about job cuts.
+   A company's WARN notices in the 45-day window are one layoff, except for months already in `data/seen.csv`. `Employees Cut` is one state's total, so that it matches the linked page; other states go in `Reviewer Notes`. When the layoff is finished, the IDs of all its months go in `data/seen.csv`.
 2. Dedup on company + layoff month against `data/seen.csv`. The file is public, so it holds only `Candidate ID` and `First Seen`, never a name or outcome. An announcement within 3 months of an unseen 8-K or WARN notice is folded into it, and the official source stays the main one. If an earlier record of the same layoff is still `Pending`, the new source is added to its `Reviewer Notes` and no new record is made. Otherwise the lead goes on as a new layoff, flagged as a possible duplicate.
-3. For each new layoff, `evidence.py` asks Claude for one quote that links it to AI. It reads the announcement's text first, then uses at most 2 web searches. Bare WARN notices go last. Without a usable quote there is no entry.
+3. For each new layoff, `evidence.py` asks Claude for one quote that links it to AI. It reads the announcement's text first, then uses at most 2 web searches. Discovery and SEC leads go before bare WARN notices. A layoff known only from WARN notices is searched only if they add up to 250+ employees over all states. A smaller one is counted as `warn_under_250` and not marked as seen, because more notices can follow. Seeds are exempt. Without a usable quote there is no entry.
    `verify.py` checks the quote on its page, and `second_check.py` asks Sonnet. Then, if the budget allows, `match.py` looks for a people-first statement (max 2 searches) made in the 12 months before the layoff was announced, with the same two checks. Search windows come from `Layoff Announced`, not `Layoff Date`.
 4. `verify.py` fetches each quote's page and checks the quote appears verbatim. For an 8-K, a 6-K or WARN notice, the layoff side counts as verified by provenance, because our collectors fetched it from the official source; `Reviewer Notes` says which file or filing. For a discovery lead, the page check in `discover.py` applies, and its date and number are always flagged. A filing's layoff date (its filing date), headcount (read by `headcount.py`) and scope are always flagged for the reviewer. A filing without one clear headcount or percentage is skipped.
 5. The page check returns `verified`, `needs_review`, `failed` or `unreachable`. Only `verified` or `needs_review` goes on, with the reason in `Reviewer Notes`. If the AI quote fails, nothing goes to Airtable; only the reason is logged, without the company. If the people-first statement fails, the entry goes ahead without it.
@@ -47,6 +48,14 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 - **Airtable guard:** a run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap (7 for weeks, 11 for seeds) add up to more than 900.
 - **Never add a workflow input that names a company.** Public logs show the values that a step is given.
 
+### Discovery test
+
+`discovery-test.yml` tries the discovery search on a past window of up to 4 days. It is started by hand only, with three inputs: `start`, `end` and `plan`.
+
+- **It only reads:** no Airtable secrets, artifact, commit or log file. `src/public_files.py` refuses files from this job.
+- **The company to look for is the secret `DISCOVERY_TEST_COMPANY`.** Never print it, name it in the repo or make it an input. The public log says only `control_not_returned`, `control_refused` with a fixed reason, or `control_passed`.
+- **Limit:** one request, never repeated after it may have been billed. The run fails if it cost more than $0.06. The API can't stop a request at a price, so this is checked afterwards.
+
 ## Repo layout
 
 | Path | Purpose |
@@ -67,7 +76,7 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 | `src/headcount.py` | Reads the size and scope of a layoff from text, and finds a given number on a page, with fixed rules |
 | `src/public_files.py` | Formats of the committed files, and the check before each commit. Standard library only |
 | `src/backfill.py` | Backfill rules: weeks left, spending caps, Airtable guard, and the check of a seed |
-| `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup`, `backfill weeks\|seeds` |
+| `src/run.py` | Entry point: `pipeline [--dry-run]`, `export`, `cleanup`, `backfill weeks\|seeds`, `discovery-test` |
 | `.github/workflows/` | One workflow for each job, and `commit.yml`, the only one with write access |
 | `site/` | Public static site for GitHub Pages |
 | `data/` | `entries.csv` (the permanent public record), `seen.csv` (dedup) |
@@ -96,7 +105,8 @@ GitHub Actions runs the pipeline at 7:17 AM and 7:17 PM, the export at 12:23 PM,
 **Claude API**
 - Model IDs live in `config.py`. `claude-haiku-5-5` for search and extraction, and `claude-sonnet-5-6` for the second check. The second check never sees the first label.
 - Web search costs $10 per 1,000 searches. Hard caps: $0.18 per run ($11.16 in a 31-day month), 4 layoffs per run, 2 searches for the AI link and 2 for the people-first statement. $0.07 is set aside before each layoff, and $0.05 before a people-first search. The discovery search goes first and uses up to 4 searches, inside the same $0.18.
-- The backfill has caps of its own, on top of these (see "Backfill").
+- The backfill has caps of its own, on top of these (see "Backfill"). So does the discovery test.
+- The log explains an empty discovery answer: how many pages the search returned, and Claude's own counts of the layoffs that it left out, by fixed reason. Those counts decide nothing.
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.
 
 **Airtable**

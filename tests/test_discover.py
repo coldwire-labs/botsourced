@@ -33,6 +33,7 @@ LAYOFF = {
     "company_url": COMPANY_URL,
     "news_url": NEWS_URL,
 }
+NOTHING_LEFT_OUT = dict.fromkeys(discover.LEFT_OUT, 0)
 TEXT = "<p>December 21, 2026. Acme Rockets will lay off about 1,200 employees.</p>"
 
 
@@ -58,7 +59,8 @@ def layoff(**changes: Any) -> dict[str, Any]:
 def answer(*layoffs: Any, **changes: Any) -> Any:
     urls = search_block(COMPANY_URL, NEWS_URL)
     options = {"blocks": [urls], "searches": 4, "input_tokens": 75_000} | changes
-    return reply({"layoffs": list(layoffs)}, **options)
+    left_out = options.pop("left_out", NOTHING_LEFT_OUT)
+    return reply({"layoffs": list(layoffs), "left_out": left_out}, **options)
 
 
 def run(outcome: Any, pages: dict[str, Any] | None = None, **options: Any) -> Any:
@@ -94,6 +96,9 @@ def test_request_has_the_agreed_limits() -> None:
     item = schema["properties"]["layoffs"]["items"]
     assert set(item["required"]) == set(LAYOFF) == set(item["properties"])
     assert schema["additionalProperties"] is item["additionalProperties"] is False
+    left_out = schema["properties"]["left_out"]
+    assert set(left_out["required"]) == set(discover.LEFT_OUT) == set(left_out["properties"])
+    assert left_out["additionalProperties"] is False
 
 
 def test_prompt_states_the_limits_and_distrusts_pages() -> None:
@@ -308,8 +313,9 @@ def test_a_bad_layoff_is_dropped_and_the_others_are_kept(
     ("outcome", "reason"),
     [
         (reply("not json"), "answer is not JSON"),
-        (reply({"layoffs": 1}), "expected fields"),
+        (reply({"layoffs": 1, "left_out": NOTHING_LEFT_OUT}), "expected fields"),
         (reply({"layoffs": [], "more": 1}), "expected fields"),
+        (reply({"layoffs": []}), "expected fields"),
         (answer(stop_reason="max_tokens"), "model stopped early: max_tokens"),
         (answer(searches=0), "answered without searching"),
     ],
@@ -324,6 +330,51 @@ def test_a_bad_answer_is_a_warning(outcome: Any, reason: str) -> None:
 def test_no_layoffs_is_a_normal_answer() -> None:
     result = run(answer())
     assert (result.found, result.failure, result.warnings) == ([], "", [])
+
+
+def test_an_empty_answer_is_explained() -> None:
+    urls = [NEWS_URL, "https://www.prnewswire.com/a", COMPANY_URL, "http://bad", COMPANY_URL]
+    left_out = NOTHING_LEFT_OUT | {"outside_dates": 6, "no_allowed_page": 2}
+    counts = run(answer(blocks=[search_block(*urls)], left_out=left_out)).counts
+    assert (counts["discovery_results"], counts["discovery_results_listed"]) == (4, 2)
+    assert (counts["left_out_outside_dates"], counts["left_out_no_allowed_page"]) == (6, 2)
+    assert counts["discovery_found"] == 0
+    assert set(counts) <= set(public_files.DISCOVERY_COUNTS)
+    assert {f"left_out_{name}" for name in discover.LEFT_OUT} <= set(public_files.DISCOVERY_COUNTS)
+
+
+def test_results_are_counted_even_if_the_answer_is_unusable() -> None:
+    assert run(answer(stop_reason="max_tokens")).counts["discovery_results"] == 2
+
+
+@pytest.mark.parametrize(
+    "left_out",
+    [
+        None,
+        {},
+        NOTHING_LEFT_OUT | {"Acme": 1},
+        NOTHING_LEFT_OUT | {"no_size": -1},
+        NOTHING_LEFT_OUT | {"no_size": True},
+        NOTHING_LEFT_OUT | {"no_size": "Acme"},
+    ],
+)
+def test_bad_counts_are_dropped_and_the_layoffs_are_kept(left_out: Any) -> None:
+    result = run(answer(layoff(), left_out=left_out))
+    assert len(result.found) == 1
+    assert result.reasons == {"discovery: the counts of layoffs left out are not valid": 1}
+    assert not any(name.startswith("left_out") for name in result.counts)
+
+
+def test_the_outcome_of_each_layoff_is_kept_privately() -> None:
+    small, unread = layoff(company="Small Co", employees=9), layoff(company="Beta Boats")
+    result = run(answer(layoff(), small, unread, 7))
+    assert result.outcomes == [
+        discover.Outcome("Acme Rockets"),
+        discover.Outcome("Small Co", "layoff is under the size limit"),
+        discover.Outcome("Beta Boats", "company name is not on the page"),
+    ]
+    many = run(answer(*[layoff()] * 11)).outcomes
+    assert many[-1].problem == "not checked, because of the limits on one run"
 
 
 def test_a_failed_search_is_a_failure() -> None:

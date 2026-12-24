@@ -78,6 +78,11 @@ DISCOVERY_MIN_EMPLOYEES = 100
 DISCOVERY_MAX_LAYOFFS = 10
 # A limit on checking all the pages it found.
 DISCOVERY_CHECK_SECONDS = 240.0
+# The discovery test, started by hand for a past window. It makes one request. The API can't stop
+# a request at a price, so a run that passes this limit fails after the fact.
+DISCOVERY_TEST_MAX_DOLLARS = Decimal("0.06")
+# As long as the pipeline's own window, both ends included.
+DISCOVERY_TEST_MAX_DAYS = 4
 # Sites where companies publish their own statements and filings.
 COMPANY_STATEMENT_DOMAINS = (
     "accessnewswire.com",
@@ -206,6 +211,9 @@ AIRTABLE_RECORD_WARNING = 800
 # The pipeline. How many days back each source is read. States publish notices late.
 EDGAR_LOOKBACK_DAYS = 7
 WARN_LOOKBACK_DAYS = 45
+# A layoff known only from WARN notices is searched for if the notices of all states add up to
+# this many employees. The log counts the others as warn_under_250.
+WARN_MIN_SEARCH_EMPLOYEES = 250
 # How recently a layoff found by the discovery search must have been announced.
 DISCOVERY_LOOKBACK_DAYS = 3
 # Scope: a layoff counts if it reaches either of these.
