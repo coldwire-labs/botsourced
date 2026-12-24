@@ -19,6 +19,8 @@ from src import (
     match,
     public_files,
     run,
+    second_check,
+    sites,
     verify,
 )
 from src.collect_edgar import Filing
@@ -29,15 +31,16 @@ from tests.test_airtable import (
     block_network,  # noqa: F401 - an autouse fixture
     http_error,
 )
+from tests.fake_claude import AI_QUOTE, QUOTE, FakeClaude, ai_evidence, statement, verified
+from tests.test_match import FakeClient, reply, search_block
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 TODAY = NOW.date()
 BASE = "appFAKEFAKEFAKE00"
 LAYOFF_DAY = TODAY + timedelta(days=30)
 SHA = "f" * 64
-QUOTE = "Our people are the heart of Zanzibarium"
 CA_PAGE = "https://edd.ca.gov/warn"
-NEWS_URL = "https://news.example.com/a"
+NEWS_URL = "https://www.reuters.com/a"
 
 
 def notice(company: str = "Acme Rockets Inc", employees: int = 120, **changes: Any) -> Notice:
@@ -57,19 +60,19 @@ def notice(company: str = "Acme Rockets Inc", employees: int = 120, **changes: A
 
 
 def filing(
-    company: str = "Beta Boats Corp", excerpt: str = "The layoffs affect 300 employees."
+    company: str = "Beta Boats Corp",
+    excerpt: str = "The layoffs affect 300 employees.",
+    form: str = "8-K",
+    day: date = TODAY,
 ) -> Filing:
-    return Filing(company, "1", TODAY, "0000000001-26-000001", "https://www.sec.gov/f.htm", excerpt)
+    url = "https://www.sec.gov/f.htm"
+    pages = ((url, excerpt),)
+    return Filing(form, company, "1", day, "0000000001-26-000001", url, excerpt, pages)
 
 
 def announced(company: str = "Acme Rockets", **changes: Any) -> discover.Discovery:
-    base = discover.Discovery(company, TODAY, NEWS_URL, "News", 5000, None, (discover.NEWS_CHECK,))
+    base = discover.Discovery(company, TODAY, NEWS_URL, "News", 5000, None, (sites.NEWS_CHECK,))
     return replace(base, **changes)
-
-
-def statement(event: match.LayoffEvent) -> match.Statement:
-    day = TODAY - timedelta(days=60)
-    return match.Statement(event, QUOTE, "https://www.example.com/s", day, "Jo Example, CEO", 0.8)
 
 
 def lead_id(company: str, day: date = LAYOFF_DAY) -> str:
@@ -87,14 +90,11 @@ class World:
         self.edgar: Any = collect_edgar.CollectResult()
         self.warn: Any = collect_warn.CollectResult(notices=[notice()])
         self.discovery: Any = discover.DiscoveryResult()
-        self.answer: Any = lambda events: match.MatchResult(
-            statements=[statement(event) for event in events], searches=3, dollars=Decimal("0.04")
-        )
-        self.checks: list[Any] = []
         self.airtable = FakeAirtable()
         self.calls: list[str] = []
-        self.searched: list[str] = []
-        self.caps: list[dict[str, Any]] = []
+        self.claude = FakeClaude(self.calls)
+        self.skipped: Any = None
+        self.focus = ""
 
     def give(self, name: str) -> Any:
         self.calls.append(name)
@@ -103,24 +103,16 @@ class World:
             raise value
         return value
 
-    def discover(self, matcher: Any, today: date, start: Any = None) -> discover.DiscoveryResult:
+    def collect_edgar(self, start: date, end: date, skip: Any) -> Any:
+        self.skipped = skip
+        return self.give("edgar")
+
+    def discover(
+        self, matcher: Any, today: date, start: Any = None, focus: str = ""
+    ) -> discover.DiscoveryResult:
         assert today == TODAY and start is None
+        self.focus = focus
         return self.give("discovery")
-
-    def find(self, events: Any) -> match.MatchResult:
-        self.calls.append("match")
-        found = list(events)
-        self.searched = [event.company for event in found]
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer(found)
-
-    def check(self, item: match.Statement) -> verify.Verification:
-        self.calls.append("verify")
-        result = self.checks.pop(0) if self.checks else (verify.Status.VERIFIED, "")
-        if isinstance(result, Exception):
-            raise result
-        return verify.Verification(item, *result, item.url, NOW)
 
     def seen_ids(self) -> set[str]:
         return set(public_files.parse_seen(self.seen.read_text()))
@@ -143,21 +135,14 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("AIRTABLE_TOKEN", TOKEN)
     monkeypatch.setenv("AIRTABLE_BASE_ID", BASE)
-    monkeypatch.setattr(collect_edgar, "collect", lambda *args: world.give("edgar"))
+    monkeypatch.setattr(collect_edgar, "collect", world.collect_edgar)
     monkeypatch.setattr(collect_warn, "collect", lambda *args: world.give("warn"))
     monkeypatch.setattr(discover, "discover", world.discover)
 
-    class FakeMatcher:
-        def __init__(self, **caps: Any) -> None:
-            world.caps.append(caps)
-
-        match = staticmethod(world.find)
-
-    monkeypatch.setattr(match, "Matcher", FakeMatcher)
-    monkeypatch.setattr(verify, "verify", world.check)
+    world.claude.install(monkeypatch)
     monkeypatch.setattr(run, "AirtableClient", lambda *args: world.airtable.client)
     real = run.run_pipeline
-    monkeypatch.setattr(run, "run_pipeline", lambda r, dry: real(r, dry, world.seen))
+    monkeypatch.setattr(run, "run_pipeline", lambda r, dry, logs: real(r, dry, world.seen, logs))
     return world
 
 
@@ -167,19 +152,22 @@ def go(world: World, *arguments: str) -> int:
 
 # --- The whole pipeline ---
 
+RESEARCH = ["ai", "verify", "label", "people", "verify", "people_check"]
+
 
 def test_creates_a_pending_candidate_then_marks_it_seen(world: World) -> None:
     assert go(world) == 0
-    assert world.calls == ["edgar", "warn", "discovery", "match", "verify"]
+    assert world.calls == ["edgar", "warn", "discovery", *RESEARCH]
     (row,) = world.rows()
     assert row["Status"] == "Pending"
     assert row["Employees Cut"] == 120
     assert row["Layoff Source"] == "WARN notice"
-    assert config.FIELD_AI_CONFIRMED not in row
+    assert (row["Scope"], row["AI Link"], row["AI Quote"]) == ("US", "AI cited", AI_QUOTE)
+    assert row["Statement Quote"] == QUOTE
     assert f"official page {CA_PAGE}, fetched {TODAY}, SHA-256 {SHA}" in row["Reviewer Notes"]
     assert world.seen_ids() == {lead_id("Acme Rockets Inc")}
     log = world.log()
-    assert (log["exit_code"], log["counts"]["created"], log["dollars"]) == (0, 1, "0.0400")
+    assert (log["exit_code"], log["counts"]["created"], log["dollars"]) == (0, 1, "0.0300")
     assert log["airtable_calls"] == 2
 
 
@@ -189,7 +177,7 @@ def test_a_seen_layoff_is_not_searched_again(world: World) -> None:
     for path in world.logs.iterdir():
         path.unlink()
     assert go(world) == 0
-    assert "match" not in world.calls
+    assert "ai" not in world.calls
     assert world.log()["counts"]["already_seen"] == 1
 
 
@@ -206,7 +194,7 @@ def test_dry_run_has_no_airtable_calls_and_changes_no_files(
     assert list(world.logs.iterdir()) == []
     # On a maintainer's own computer it shows what it would create.
     output = capsys.readouterr().out
-    assert "Company: Acme Rockets Inc" in output and QUOTE in output
+    assert "Company: Acme Rockets Inc" in output and AI_QUOTE in output
 
 
 def test_public_output_and_log_have_no_names_text_or_secrets(
@@ -224,23 +212,20 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
         failure="BadRequestError (HTTP 400): Frobozz", details=["Frobozz"]
     )
 
-    def answer(events: list[match.LayoffEvent]) -> match.MatchResult:
-        return match.MatchResult(
-            statements=[statement(events[0]), statement(events[1])],
-            rejections=[match.Problem(events[2], "quote is over 14 words")],
-            failures=[match.Problem(events[3], "BadRequestError (HTTP 400): Xyzzy Retail")],
-        )
-
-    world.answer = answer
-    world.checks = [
-        (verify.Status.FAILED, "quote is not on the page"),
+    outcomes = {
+        names[2]: match.InvalidAnswerError("quote is over 14 words"),
+        names[3]: match.RequestFailedError("BadRequestError (HTTP 400): Xyzzy Retail", True),
+    }
+    world.claude.ai = lambda event: outcomes.get(event.company) or ai_evidence(event)
+    world.claude.checks = [
+        {"status": verify.Status.FAILED, "reason": "quote is not on the page"},
         ValueError("Quuxly Motors"),
     ]
     assert go(world) == 1
     output = capfd.readouterr()
     (path,) = world.logs.iterdir()
     shown = output.out + output.err + path.read_text()
-    private = (*names, "Frobozz", "frobozz", QUOTE, "Zanzibarium", TOKEN, BASE, "https:")
+    private = (*names, "Frobozz", "frobozz", QUOTE, AI_QUOTE, "Zanzibarium", TOKEN, BASE, "https:")
     for text in (*private, *(lead_id(name) for name in names)):
         assert text not in shown
     for text in private:
@@ -250,12 +235,12 @@ def test_public_output_and_log_have_no_names_text_or_secrets(
         "edgar_failed: EdgarError",
         "warn_failed: TX HTTP 500",
         "discovery_failed: BadRequestError HTTP 400",
+        "research_crashed: ValueError",
         "claude_failed: BadRequestError HTTP 400",
-        "verify_crashed: ValueError",
     ]
     assert log["reasons"] == {
         "failed: quote is not on the page": 1,
-        "invalid answer: quote is over 14 words": 1,
+        "invalid AI answer: quote is over 14 words": 1,
     }
     # The failed request and the crash are tried again. The other two are settled.
     assert world.seen_ids() == {lead_id(names[0]), lead_id(names[2])}
@@ -339,7 +324,7 @@ def test_gaps_and_missing_days_are_warnings(world: World) -> None:
 def test_a_page_that_does_not_pass_is_settled_without_airtable(
     status: verify.Status, world: World
 ) -> None:
-    world.checks = [(status, "HTTP 403")]
+    world.claude.checks = [{"status": status, "reason": "HTTP 403"}]
     assert go(world) == 0
     assert world.airtable.requests == []
     assert world.seen_ids() == {lead_id("Acme Rockets Inc")}
@@ -347,33 +332,201 @@ def test_a_page_that_does_not_pass_is_settled_without_airtable(
 
 
 def test_needs_review_becomes_a_candidate_with_the_reason(world: World) -> None:
-    world.checks = [(verify.Status.NEEDS_REVIEW, "company name is not on the page")]
+    reason = "company name is not on the page"
+    world.claude.checks = [{"status": verify.Status.NEEDS_REVIEW, "reason": reason}]
     assert go(world) == 0
     assert "needs review: company name is not on the page" in world.rows()[0]["Reviewer Notes"]
 
 
-def test_companies_past_the_cap_wait_for_the_next_run(world: World) -> None:
-    world.answer = lambda events: match.MatchResult(
-        not_searched=[match.Problem(event, "reached 4 companies") for event in events]
-    )
+def test_layoffs_past_the_cap_wait_for_the_next_run(world: World) -> None:
+    world.warn.notices = [notice(f"Company {n}", 900 - n) for n in range(6)]
+    world.claude.cost = Decimal("0.01")
     assert go(world) == 0
-    assert world.seen_ids() == set()
-    assert world.log()["counts"]["waiting"] == 1
+    log = world.log()
+    assert (len(world.claude.searched), log["counts"]["waiting"]) == (4, 2)
+    assert len(world.seen_ids()) == 4
 
 
-def test_claude_sign_in_failure_exits_1_and_nothing_is_seen(world: World) -> None:
-    world.answer = match.MatchError("sign-in failed")
+def test_the_run_stops_before_it_could_pass_the_spending_cap(world: World) -> None:
+    world.warn.notices = [notice(f"Company {n}", 900 - n) for n in range(4)]
+    world.claude.cost = Decimal("0.06")
+    assert go(world) == 0
+    # $0.12 is spent, and the next layoff needs $0.07 of the $0.18.
+    assert world.log()["counts"]["waiting"] == 2
+    assert len(world.rows()) == 2
+
+
+def test_the_people_first_search_is_skipped_when_the_budget_is_low(world: World) -> None:
+    world.claude.cost = Decimal("0.14")
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert not {"Statement Quote", "Speaker", "Statement Date", "Statement URL"} & set(row)
+    assert "No people-first statement: this run had no budget left" in row["Reviewer Notes"]
+    assert "people" not in world.calls
+
+
+def test_claude_sign_in_failure_exits_1_and_nothing_is_seen(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail() -> None:
+        raise match.MatchError("sign-in failed")
+
+    monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", "/nowhere")
+    monkeypatch.setattr(match, "refresh_identity_token", fail)
     assert go(world) == 1
     assert world.seen_ids() == set()
     assert world.log()["counts"]["waiting"] == 1
 
 
-def test_failed_web_search_is_reported(world: World) -> None:
-    world.answer = lambda events: match.MatchResult(
-        failures=[match.Problem(events[0], "web search failed: too_many_requests")]
+@pytest.mark.parametrize(
+    ("error", "logged", "tried"),
+    [
+        (match.SearchFailedError("web search failed: x"), "claude_failed: web search", 2),
+        (match.RequestFailedError("APITimeoutError: x", False), "claude_failed: APITimeout", 2),
+        (match.RequestFailedError("RateLimitError (HTTP 429)", True), "claude_failed: Rate", 1),
+    ],
+)
+def test_a_failed_request_waits_and_a_final_one_stops_the_run(
+    error: Exception, logged: str, tried: int, world: World
+) -> None:
+    world.warn.notices = [notice("Large Co", 900), notice("Small Co", 60)]
+    world.claude.ai = lambda event: error
+    assert go(world) == 1
+    log = world.log()
+    assert log["errors"][0].startswith(logged)
+    assert (len(world.claude.searched), log["counts"]["waiting"]) == (tried, 2)
+    assert world.seen_ids() == set()
+
+
+# --- Quotes and their checks ---
+
+
+def test_the_real_searches_and_checks_fit_together(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uses the real modules, with canned answers in place of Claude's."""
+    monkeypatch.undo()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    for name in match.FORBIDDEN_CREDENTIALS:
+        monkeypatch.delenv(name, raising=False)
+    ai_url, people_url = "https://www.reuters.com/ai", "https://www.betaboats.com/people"
+    said = {"found": True, "speaker": "Jo Example, CEO", "confidence": 0.9}
+    ai = {"quote": AI_QUOTE, "url": ai_url, "statement_date": f"{TODAY}", "label": "AI cited"}
+    day = f"{TODAY - timedelta(days=60)}"
+    people = {"quote": QUOTE, "url": people_url, "statement_date": day}
+    fine = {"in_context": True, "said_by_company": True, "reason": "It fits."}
+    small = {"input_tokens": 5_000, "output_tokens": 500}
+    client = FakeClient(
+        reply(said | ai, [search_block(ai_url)], searches=2, **small),
+        reply(fine | {"label": "AI in context"}, [], searches=0, **small),
+        reply(said | people, [search_block(people_url)], searches=1, **small),
+        reply(fine | {"people_first": True}, [], searches=0, **small),
     )
+    page = f"<p>Beta Boats said: {AI_QUOTE}. {QUOTE}.</p>"
+    monkeypatch.setattr(verify.PageClient, "get", lambda self, url: verify.Page(url, page))
+    matcher = match.Matcher(client, lambda: None, TODAY)
+    item = report()
+    (lead,) = run.edgar_leads([filing()], item)
+    (candidate,), settled = run.research_leads(matcher, [lead], 4, item)
+    assert settled == {} and item.errors == []
+    fields = airtable.to_fields(candidate, TODAY)
+    assert (fields["AI Link"], fields["AI Quote"]) == ("AI in context", AI_QUOTE)
+    assert (fields["Statement Quote"], fields["Statement URL"]) == (QUOTE, people_url)
+    assert [request["model"] for request in client.requests] == [
+        config.CLAUDE_MODEL,
+        config.SECOND_CHECK_MODEL,
+    ] * 2
+    # Three searches, 10,000 tokens in and 1,000 out for each model.
+    assert item.values["dollars"] == "0.0615"
+
+
+def test_no_link_to_ai_means_no_entry(world: World) -> None:
+    world.claude.ai = lambda event: None
+    assert go(world) == 0
+    assert world.rows() == [] and world.airtable.requests == []
+    assert world.seen_ids() == {lead_id("Acme Rockets Inc")}
+    assert world.log()["counts"]["no_ai_quote"] == 1
+
+
+def test_the_second_check_can_lower_a_label(world: World) -> None:
+    world.claude.label = second_check.Opinion("", "It is only a plan.", config.AI_IN_CONTEXT)
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert row["AI Link"] == "AI in context"
+    assert (
+        "CHECK: AI Link is AI in context. The first search said AI cited. Second check by "
+        "claude-sonnet-5-6: It is only a plan."
+    ) in row["Reviewer Notes"]
+    assert world.log()["counts"]["second_check_lowered"] == 1
+
+
+def test_the_second_check_never_raises_a_label(world: World) -> None:
+    world.claude.ai = lambda event: ai_evidence(event, config.AI_IN_CONTEXT)
+    assert go(world) == 0
+    assert world.rows()[0]["AI Link"] == "AI in context"
+    assert world.log()["counts"]["second_check_confirmed"] == 2
+
+
+def test_the_second_check_can_reject_the_layoff(world: World) -> None:
+    world.claude.label = second_check.Opinion("the quote is out of context", "Zyzzyva", "AI cited")
+    assert go(world) == 0
+    assert world.rows() == [] and "people" not in world.calls
+    assert world.seen_ids() == {lead_id("Acme Rockets Inc")}
+    log = world.log()
+    assert log["reasons"] == {"second check: the quote is out of context": 1}
+    assert log["counts"]["second_check_rejected"] == 1
+
+
+def test_an_unusable_second_check_creates_nothing_and_is_tried_again(world: World) -> None:
+    world.claude.label = match.InvalidAnswerError("model stopped early: refusal")
+    assert go(world) == 0
+    assert world.rows() == [] and world.seen_ids() == set()
+    log = world.log()
+    assert log["warnings"] == ["second_check_unusable"]
+    assert (log["counts"]["second_check_unusable"], log["counts"]["waiting"]) == (1, 1)
+
+
+def test_a_pdf_cannot_be_checked_twice_so_it_is_refused(world: World) -> None:
+    pdf = {"status": verify.Status.NEEDS_REVIEW, "reason": "page is a PDF", "text": ""}
+    world.claude.checks = [pdf]
+    assert go(world) == 0
+    assert world.rows() == [] and "label" not in world.calls
+
+
+@pytest.mark.parametrize(
+    ("change", "note"),
+    [
+        ({"statement": lambda event: None}, "none was found"),
+        (
+            {"statement": lambda event: match.InvalidAnswerError("quote is over 14 words")},
+            "an answer could not be used: quote is over 14 words",
+        ),
+        ({"people": match.InvalidAnswerError("x")}, "an answer could not be used"),
+        (
+            {"people": second_check.Opinion("the company did not say it", "No.")},
+            "the second check refused the one found: the company did not say it",
+        ),
+        (
+            {"checks": [{}, {"status": verify.Status.FAILED, "reason": "HTTP 404"}]},
+            "the page of the one found failed its check: HTTP 404",
+        ),
+    ],
+)
+def test_an_entry_goes_ahead_without_a_people_first_statement(
+    change: dict[str, Any], note: str, world: World
+) -> None:
+    for name, value in change.items():
+        setattr(world.claude, name, value)
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert row["AI Quote"] == AI_QUOTE and "Statement Quote" not in row
+    assert f"No people-first statement: {note}" in row["Reviewer Notes"]
+
+
+def test_a_failed_people_first_search_is_an_error_but_keeps_the_entry(world: World) -> None:
+    world.claude.statement = lambda event: match.RequestFailedError("APITimeoutError", False)
     assert go(world) == 1
-    assert world.log()["errors"] == ["claude_failed: web search"]
+    assert len(world.rows()) == 1 and world.seen_ids() == {lead_id("Acme Rockets Inc")}
 
 
 def test_airtable_failure_exits_1_and_is_tried_again(world: World) -> None:
@@ -386,11 +539,12 @@ def test_airtable_failure_exits_1_and_is_tried_again(world: World) -> None:
 
 
 def test_refused_candidate_exits_1_and_is_not_seen(world: World) -> None:
-    def answer(events: list[match.LayoffEvent]) -> match.MatchResult:
-        late = replace(statement(events[0]), statement_date=TODAY + timedelta(days=1))
-        return match.MatchResult(statements=[late])
+    def answer(event: match.LayoffEvent) -> Any:
+        found = ai_evidence(event)
+        late = replace(found.statement, statement_date=TODAY + timedelta(days=1))
+        return replace(found, statement=late)
 
-    world.answer = answer
+    world.claude.ai = answer
     assert go(world) == 1
     assert world.seen_ids() == set()
     assert world.log()["counts"]["refused_candidates"] == 1
@@ -432,7 +586,9 @@ def test_an_unsafe_log_is_not_written_or_shown(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(
-        run, "collect_leads", lambda day, report: report.warnings.append("a\nb") or {}
+        run,
+        "collect_leads",
+        lambda day, report, skip: report.warnings.append("a\nb") or ({}, {}),
     )
     assert go(world) == 1
     assert list(world.logs.iterdir()) == []
@@ -445,7 +601,7 @@ def test_the_identity_token_is_fetched_after_collecting(
     monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", "/nowhere")
     monkeypatch.setattr(match, "refresh_identity_token", lambda: world.calls.append("token"))
     assert go(world) == 0
-    assert world.calls == ["edgar", "warn", "token", "discovery", "match", "verify"]
+    assert world.calls == ["edgar", "warn", "token", "discovery", *RESEARCH]
 
 
 # --- Building layoffs ---
@@ -517,14 +673,15 @@ def test_an_earlier_second_source_is_flagged() -> None:
     assert "this is earlier than Layoff Announced" in main.notes[-1]
 
 
-def test_a_statement_after_a_late_notices_layoff_is_flagged() -> None:
+@pytest.mark.parametrize(("days", "flagged"), [(61, True), (60, True), (59, False)])
+def test_a_statement_after_a_late_notices_layoff_is_flagged(
+    days: int, flagged: bool, world: World
+) -> None:
     # The statement is 60 days old.
-    for days, flagged in ((61, True), (60, True), (59, False)):
-        (lead,) = run.warn_leads([notice(layoff_date=TODAY - timedelta(days=days))])
-        said = statement(lead.event)
-        checked = verify.Verification(said, verify.Status.VERIFIED, "", said.url, NOW)
-        made = run.to_candidate(lead, said, checked)
-        assert ("made on or after Layoff Date" in made.reviewer_notes) is flagged
+    world.warn.notices = [notice(layoff_date=TODAY - timedelta(days=days))]
+    assert go(world) == 0
+    text = world.rows()[0]["Reviewer Notes"]
+    assert ("made on or after Layoff Date" in text) is flagged
 
 
 def test_the_state_with_the_most_employees_is_used() -> None:
@@ -567,10 +724,11 @@ def test_a_statement_date_that_is_not_on_the_page_is_flagged(
     found: bool | None, flagged: bool
 ) -> None:
     (lead,) = run.warn_leads([notice()])
-    said = statement(lead.event)
-    checked = verify.Verification(said, verify.Status.VERIFIED, "", said.url, NOW, found)
-    notes = run.to_candidate(lead, said, checked).reviewer_notes
-    assert ("CHECK: Statement Date is Claude's" in notes) is flagged
+    checked = verified(statement(lead.event), has_statement_date=found)
+    for name, date_field in (("Statement", "Statement Date"), ("AI quote", "AI Statement Date")):
+        notes = run.page_notes(name, date_field, checked, "")
+        text = f"CHECK: {date_field} is Claude's. It was not found on the page."
+        assert (text in notes) is flagged
 
 
 def test_an_8k_uses_a_clear_headcount_and_is_always_flagged() -> None:
@@ -584,6 +742,110 @@ def test_an_8k_uses_a_clear_headcount_and_is_always_flagged() -> None:
     assert "Layoff Date is the filing date" in text
     assert '"The layoffs affect 300 employees."' in text
     assert item.counts["edgar_no_clear_headcount"] == 1
+    assert lead.scope == "Worldwide" and "CHECK: confirm Scope" in text
+    assert lead.pages == [("https://www.sec.gov/f.htm", "The layoffs affect 300 employees.")]
+
+
+def test_a_6k_has_its_own_source_and_the_us_scope_comes_from_its_words() -> None:
+    text = "We will lay off 300 employees in the United States."
+    (lead,) = run.edgar_leads([filing(excerpt=text, form="6-K")], report())
+    assert (lead.layoff_source, lead.scope) == ("SEC 6-K", "US")
+
+
+def test_the_announcement_is_given_to_the_ai_search(world: World) -> None:
+    world.warn.notices = []
+    world.edgar.filings = [filing()]
+    assert go(world) == 0
+    assert world.claude.sizes == ["300 employees"]
+    assert world.claude.pages == [
+        [("https://www.sec.gov/f.htm", "The layoffs affect 300 employees.")]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("employees", "fraction", "text"),
+    [
+        (1500, None, "1,500 employees"),
+        (1500, 0.123, "1,500 employees, 12.3% of the workforce"),
+        (None, 0.05, "5% of the workforce"),
+    ],
+)
+def test_the_size_is_written_as_a_page_would(
+    employees: int | None, fraction: float | None, text: str
+) -> None:
+    lead = run.Lead("Acme", TODAY, TODAY, CA_PAGE, "SEC 8-K", employees, fraction)
+    assert run.size_text(lead) == text
+
+
+# --- Days of SEC filings ---
+
+
+def clear_logs(world: World) -> None:
+    for path in world.logs.iterdir():
+        path.unlink()
+
+
+def test_a_finished_day_of_filings_is_not_read_again(world: World) -> None:
+    yesterday = TODAY - timedelta(days=1)
+    world.edgar = collect_edgar.CollectResult(
+        filings=[filing(day=yesterday)], days_read=[yesterday]
+    )
+    assert go(world) == 0
+    assert world.log()["edgar_days_done"] == [f"{yesterday}"]
+    assert run.read_edgar_days(world.logs, TODAY) == {yesterday}
+
+
+def test_a_day_with_a_waiting_layoff_is_read_again(world: World) -> None:
+    yesterday, before = TODAY - timedelta(days=1), TODAY - timedelta(days=2)
+    world.edgar = collect_edgar.CollectResult(
+        filings=[filing(day=yesterday), filing("Small Co", "It cut 9 jobs.", day=before)],
+        days_read=[before, yesterday],
+    )
+    world.claude.ai = lambda event: match.RequestFailedError("APITimeoutError", False)
+    assert go(world) == 1
+    assert world.log()["edgar_days_done"] == [f"{before}"]
+
+
+def test_done_days_come_from_recent_pipeline_logs_only(world: World) -> None:
+    day = f"{TODAY - timedelta(days=1)}"
+    for name, log in {
+        f"{TODAY}T010000Z-pipeline.json": {"edgar_days_done": [day]},
+        f"{TODAY}T020000Z-pipeline.json": {},  # From before the list existed.
+        f"{TODAY}T030000Z-export.json": {"edgar_days_done": ["2026-01-01"]},
+        "2020-01-01T010000Z-pipeline.json": {"edgar_days_done": ["2020-01-01"]},
+    }.items():
+        (world.logs / name).write_text(json.dumps(log))
+    assert run.read_edgar_days(world.logs, TODAY) == {date.fromisoformat(day)}
+
+
+def test_an_unreadable_log_means_that_every_day_is_read(world: World) -> None:
+    broken = world.logs / f"{TODAY}T000000Z-pipeline.json"
+    broken.write_text("{")
+    assert go(world) == 1
+    assert world.skipped == set() and len(world.rows()) == 1
+    broken.unlink()
+    assert world.log()["errors"] == ["logs_unreadable: JSONDecodeError"]
+
+
+def test_a_failure_partway_keeps_the_filings_read_before_it(world: World) -> None:
+    world.warn.notices = []
+    world.edgar = collect_edgar.CollectResult(
+        filings=[filing()], days_read=[TODAY], failure=collect_edgar.EdgarError("down")
+    )
+    assert go(world) == 1
+    assert world.log()["errors"] == ["edgar_failed: EdgarError"]
+    assert len(world.rows()) == 1
+
+
+@pytest.mark.parametrize(
+    ("hour", "focus"), [(12, discover.AI_AND_TECH), (23, discover.EVERYTHING_ELSE)]
+)
+def test_the_two_daily_runs_look_in_different_places(
+    hour: int, focus: str, world: World
+) -> None:
+    item = run.Report("pipeline", NOW.replace(hour=hour))
+    run.find_candidates(None, {}, TODAY, item, world.logs)
+    assert world.focus == focus
 
 
 def test_an_8k_and_a_notice_for_the_same_month_become_one_layoff() -> None:
@@ -607,10 +869,14 @@ def test_scope(employees: int | None, fraction: float | None, expected: bool) ->
 
 def test_search_order(world: World) -> None:
     world.warn.notices = [notice("Small Co", 60), notice("Large Co", 900), notice("Tiny Co", 9)]
-    world.edgar.filings = [filing("Percent Co", "It will reduce its workforce by 20%.")]
+    world.edgar.filings = [
+        filing("Percent Co", "It will reduce its workforce by 20%."),
+        filing("Robot Co", "It will cut 200 jobs. AI will do more of the work."),
+    ]
     world.discovery.found = [announced("Announced Co", employees=150)]
     assert go(world) == 0
-    assert world.searched == ["Announced Co", "Percent Co", "Large Co", "Small Co"]
+    # A mention of AI comes first, and bare notices come last. Four fit in one run.
+    assert world.claude.searched == ["Robot Co", "Announced Co", "Percent Co", "Large Co"]
     assert world.log()["counts"]["too_small"] == 1
 
 
@@ -643,10 +909,10 @@ def test_a_discovery_becomes_a_flagged_candidate(world: World) -> None:
     )
     assert row["Layoff Announced"] == row["Layoff Date"] == TODAY.isoformat()
     assert row["Status"] == "Pending"
-    assert discover.NEWS_CHECK in row["Reviewer Notes"]
+    assert sites.NEWS_CHECK in row["Reviewer Notes"]
     log = world.log()
     # Both kinds of search are in the totals.
-    assert (log["searches"], log["dollars"]) == (7, "0.0890")
+    assert (log["searches"], log["dollars"]) == (6, "0.0790")
     assert log["counts"]["discovery_leads"] == 1
 
 
@@ -708,7 +974,7 @@ def test_a_later_notice_is_added_to_the_pending_record(world: World) -> None:
     before = dict(world.airtable.rows[key]["fields"])
     world.warn.notices = [notice(layoff_date=TODAY)]
     assert go(world) == 0
-    assert "match" not in world.calls
+    assert "ai" not in world.calls
     after = world.airtable.rows[key]["fields"]
     # Nothing but the notes may change.
     assert {**after, config.FIELD_NOTES: ""} == {**before, config.FIELD_NOTES: ""}
@@ -763,7 +1029,7 @@ def test_a_reviewed_or_missing_record_means_a_new_flagged_candidate(
         mark_seen(world, lead_id("Acme Rockets", month(-1)))
     world.warn.notices = [notice(layoff_date=TODAY)]
     assert go(world) == 0
-    assert world.searched == ["Acme Rockets Inc"]
+    assert world.claude.searched == ["Acme Rockets Inc"]
     assert "possible duplicate" in world.rows()[-1]["Reviewer Notes"]
     if status:
         assert world.airtable.rows[key]["fields"][config.FIELD_NOTES] == "My own note"
@@ -782,7 +1048,7 @@ def test_a_failed_merge_waits_and_is_not_repeated_as_a_new_record(world: World) 
     refusal = http_error(422, {"error": {"type": "INVALID_REQUEST"}})
     world.airtable.faults = [None, refusal]
     assert go(world) == 1
-    assert "match" not in world.calls
+    assert "ai" not in world.calls
     assert world.log()["counts"]["waiting"] == 1
     assert world.seen_ids() == {lead_id("Acme Rockets", month(-1))}
     # An update that worked but was reported as failed is not written twice.

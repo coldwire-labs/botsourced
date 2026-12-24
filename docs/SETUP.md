@@ -4,50 +4,59 @@
 
 ### Claude API
 
-The pipeline pays for each search it makes with `claude-haiku-5-5`. [Prices](https://platform.claude.com/docs/en/about-claude/pricing) as of December 2026:
+The pipeline searches with `claude-haiku-5-5`, and `claude-sonnet-5-6` makes a second check of each quote. [Prices](https://platform.claude.com/docs/en/about-claude/pricing) as of December 2026:
 
 | Item | Price |
 | --- | --- |
 | Web search | $0.01 each |
-| Input tokens | $0.10 per million ($0.50 for prompts over 100,000 tokens) |
-| Output tokens | $0.50 per million ($2.50 for prompts over 100,000 tokens) |
+| Haiku input tokens | $0.10 per million ($0.50 for prompts over 100,000 tokens) |
+| Haiku output tokens | $0.50 per million ($2.50 for prompts over 100,000 tokens) |
+| Sonnet input tokens | $2 per million |
+| Sonnet output tokens | $10 per million |
 
 These caps are in `src/config.py`. Raising one needs maintainer approval and an update to this section.
 
 | Cap | Value | Setting |
 | --- | --- | --- |
-| Searches per company | 3 | `MATCH_MAX_SEARCHES_PER_COMPANY` |
-| Companies per run | 4 | `MATCH_MAX_COMPANIES_PER_RUN` |
+| Spend per run | $0.18 | `MATCH_MAX_DOLLARS_PER_RUN` |
 | Discovery searches per run | 4 | `DISCOVERY_MAX_SEARCHES` |
-| Spend per run | $0.20 | `MATCH_MAX_DOLLARS_PER_RUN` |
-| Set aside before each company | $0.07 | `MATCH_RESERVE_DOLLARS` |
+| Layoffs researched per run | 4 | `MATCH_MAX_COMPANIES_PER_RUN` |
+| AI evidence searches per layoff | 2 | `EVIDENCE_MAX_SEARCHES` |
+| People-first searches per layoff | 2 | `MATCH_MAX_SEARCHES_PER_COMPANY` |
+| Set aside before each layoff | $0.07 | `MATCH_RESERVE_DOLLARS` |
+| Set aside before a people-first search | $0.05 | `STATEMENT_RESERVE_DOLLARS` |
 
-A run stops before a company if the amount already spent plus the $0.07 set aside would pass $0.20, so a company can start only while $0.13 or less has been spent. Discovery goes first and counts toward the total. That leaves room for about 3 companies, even if each uses all 3 searches (about $0.038). A 4th is searched only if the run has been cheap. A request that times out counts as the full $0.07, because it may still have been billed.
+A run starts a layoff only while $0.11 or less has been spent, because $0.07 is set aside for its AI evidence search and the second check. It looks for a people-first statement only while $0.13 or less has been spent. Otherwise the entry goes ahead without one. Discovery goes first and counts toward the total. A request that times out counts as $0.035, because it may still have been billed.
 
-What a 31-day month costs, at 2 runs a day (62 runs):
+About what each part costs:
 
-| Case | Per run | Per month |
-| --- | --- | --- |
-| Discovery: 4 searches | $0.049 | about $3.04 |
-| 3 companies, about $0.028 each | $0.085 | about $5.28 |
-| **Expected total** | **$0.134** | **about $8.32** |
-| **Worst case, if every run reaches its ceiling** | **$0.20** | **$12.40** |
+| Part | Cost |
+| --- | --- |
+| Discovery: 4 searches | $0.049 |
+| A layoff with no link to AI | $0.026 |
+| The second check of one quote | $0.01 to $0.03 |
+| A layoff with an AI quote and a people-first statement | $0.10 |
 
-- **Discovery** is one request per run that looks for newly announced layoffs. One of its searches is focused on tech and AI layoffs. See [Discovery search](#discovery-search).
-- **The expected cost is an estimate.** It comes from one real run in December 2026, before discovery was added: 3 companies, 7 searches, about 18,800 input tokens per search and $0.0852 in total. Check it against later runs.
+| What a month costs | Per month |
+| --- | --- |
+| **Scheduled runs, worst case:** 62 runs in 31 days, each at its $0.18 cap | **$11.16** |
+| **Seeds, worst case** | **$1.80** |
+| **Most in one month** | **$12.96** |
+
+- **Discovery** is one request per run that looks for newly announced layoffs. See [Discovery search](#discovery-search).
+- **The costs of the parts are estimates.** Only discovery's comes from real runs. Check the others against the `dollars` in the run logs.
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
 - **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
 
-**The backfill has caps of its own,** on top of the scheduled runs. Both of its modes share them:
+**The backfill has caps of its own,** on top of the scheduled runs. Seeds use them, and so would the paused `weeks` mode:
 
 | Cap | Value | Setting |
 | --- | --- | --- |
 | Whole backfill | $5.00 | `BACKFILL_MAX_DOLLARS` |
 | Per run | $0.50 | `BACKFILL_MAX_DOLLARS_PER_RUN` |
-| December 2026 | $5.00 | `BACKFILL_MONTH_DOLLARS` |
-| Any later month | $2.50 | `BACKFILL_MAX_DOLLARS_PER_MONTH` |
+| Per month | $1.80 | `BACKFILL_MAX_DOLLARS_PER_MONTH` |
 
-A full month of scheduled runs at their ceiling ($12.40) plus $2.50 is $14.90. Searching all 52 weeks costs about $2.55, and each company about $0.028 more.
+**The $5.00 total never resets.** Once it is used up, seeds stop until a maintainer raises it.
 
 ### Airtable
 
@@ -67,7 +76,7 @@ Monthly API calls, for a 31-day month:
 - **Expected:** every run looks for Pending records and has a candidate, none needs a note, and Airtable holds up to 200 records in total. The export reads the Approved and Rejected ones together, 100 per call.
 - **Busiest:** every run also adds notes and creates 4 candidates, all are approved within a day, and the cleanup keeps up.
 - **Worst case:** every run reaches its cap in `src/config.py` (`AIRTABLE_MAX_REQUESTS_...`). Retries count toward the caps. The export's cap covers a full base of 1,000 records with one retry.
-- **Backfill:** at most 7 calls per `weeks` run and 11 per `seeds` run. A run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap add up to more than 900. So early in a full month only 1 or 2 runs fit, and later more do.
+- **Seeds:** at most 11 calls per run. A run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap add up to more than 900. So early in a full month only 1 or 2 runs fit, and later more do.
 - **Not included:** other extra runs by hand, and anything else that uses the workspace's API.
 - **Over the limit:** Airtable gives one 30-day grace period, once. After that it refuses calls until the 1st of the next month (UTC).
 
@@ -76,20 +85,36 @@ Monthly API calls, for a 31-day month:
 `python3 scripts/setup_airtable.py` creates the `Entries` table once, with a temporary token that can change the table's structure. Then add the `Gap (weeks)` field by hand, as a formula:
 
 ```text
-DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')
+IF({Statement Date}, DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks'), BLANK())
 ```
 
 The pipeline's own token can't add or change fields, so any later change to them is made by hand.
 
-**A table made before `Layoff Announced` existed** needs these steps, in this order. Don't run the pipeline or the export until they are done and the matching code is pushed:
+| Field | Type | Notes |
+| --- | --- | --- |
+| `Scope` | Single select: `US`, `Worldwide`, `Outside US` | Where the number applies. For `Outside US`, the country is in `Reviewer Notes` |
+| `AI Link` | Single select: `AI cited`, `AI in context` | See [What makes an entry](#what-makes-an-entry) |
+| `AI Quote`, `AI Speaker`, `AI Statement Date`, `AI Statement URL` | Long text, single line text, date, URL | Always filled in |
+| `Statement Quote`, `Speaker`, `Statement Date`, `Statement URL` | The same types | The people-first statement: all four filled in, or all blank |
+| `Layoff Source` | Single select: `SEC 8-K`, `WARN notice`, `Company statement`, `News`, `SEC 6-K` | |
 
-1. Add a field named exactly `Layoff Announced`: type Date, format ISO (2026-12-31), no time.
-2. Fill it in for every `Approved` record, and for every `Pending` record you may approve. For a WARN notice it is the notice date, for an 8-K the filing date, and for other sources the announcement date.
-3. Make each published record match its row in `data/entries.csv`, or the export warns about it every day.
-4. Change the `Gap (weeks)` formula to the one above.
-5. Push the code, then run the export. It should give no errors or warnings.
+**A table made before `Scope` and `AI Link` existed** needs these steps, in this order. Pause the pipeline first with `gh workflow disable pipeline.yml`.
 
-If the field is missing, Airtable refuses every new candidate and every export. If the formula still uses `Layoff Date`, the export refuses records whose two dates are a week or more apart.
+Before the matching code is pushed:
+
+1. Finish with every old record in `Entries`: they have no AI evidence, so the export would refuse them. Delete them, including any published one whose row the push removes. Do the last steps close together, because the export runs every day at 12:23 PM.
+2. Add `Scope` and `AI Link` as single selects with the options above, spelled exactly like that.
+3. Add `AI Quote` (long text), `AI Speaker` (single line text) and `AI Statement Date` (date, ISO format, no time). `AI Statement URL` already exists.
+4. Add the option `SEC 6-K` to `Layoff Source`.
+5. Change the `Gap (weeks)` formula to the one above. The old one gives an error when there is no statement.
+
+After the push:
+
+6. Delete the field `Confirmed AI-Related`.
+7. In `Seeds`, rename `US Employees Cut` to `Employees Cut`.
+8. Run `gh workflow enable pipeline.yml`, then a dry run, then the export. The export should give no errors.
+
+If a field or option is missing, Airtable refuses every new candidate and every export.
 
 ### The Seeds table
 
@@ -100,7 +125,7 @@ If the field is missing, Airtable refuses every new candidate and every export. 
 | `Company` | Single line text (the first field) |
 | `Layoff URL` | URL |
 | `Layoff Announced` | Date, ISO format, no time |
-| `US Employees Cut` | Number, no decimals |
+| `Employees Cut` | Number, no decimals. Optional |
 | `Result` | Single line text. Leave it blank: the code fills it in |
 
 ## 2. Secrets: where they live, how to add and rotate them
@@ -178,7 +203,7 @@ python -m pytest
 python -m src.run pipeline --dry-run
 ```
 
-A dry run collects, searches and checks as usual, then prints the candidates it would create. It makes no Airtable calls and changes no files, so it needs no Airtable token. **It does spend Claude credit**, up to the $0.20 cap, and needs the `ant` CLI sign-in.
+A dry run collects, searches and checks as usual, then prints the candidates it would create. It makes no Airtable calls and changes no files, so it needs no Airtable token. **It does spend Claude credit**, up to the $0.18 cap, and needs the `ant` CLI sign-in.
 
 On your own computer it prints company names. In GitHub Actions it prints totals only, because that output is public.
 
@@ -221,7 +246,7 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe requirements-dev.in
 | `pipeline.yml` | Finds candidates and sends them to Airtable | `data/seen.csv`, its run log |
 | `export.yml` | Publishes Approved entries, withdraws Rejected ones | `data/entries.csv`, its run log |
 | `cleanup.yml` | Deletes old reviewed records from Airtable | Its run log |
-| `backfill.yml` | Looks for layoffs of the past year. Started by hand only | `data/seen.csv`, its run log |
+| `backfill.yml` | Checks the layoffs in the Seeds table. Started by hand only | `data/seen.csv`, its run log |
 | `commit.yml` | Called by the other four. Checks their files and commits them | |
 
 - **One at a time:** the four share a concurrency group, and waiting runs queue up.
@@ -270,26 +295,20 @@ The schedules are on. Each one is under `on:` in its workflow file, and starts f
 - **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
 - **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
 
-### The backfill
+### Seeds and the paused backfill
 
-It has no schedule. Each run is a real run: it spends Claude credit and creates `Pending` records.
+`backfill.yml` has no schedule. Each run is a real run: it spends Claude credit and creates `Pending` records.
 
 ```sh
-gh workflow run backfill.yml -f mode=weeks
 gh workflow run backfill.yml -f mode=seeds
 ```
 
-**`weeks`** searches up to 4 past weeks per run, newest first, over the 52 weeks that end on December 23, 2026. Run it again to go on.
+It checks up to 10 rows of the [Seeds table](#the-seeds-table) that have no `Result`. The $0.50 cap is enough for about 5 layoffs that have both quotes, and for more if some have no link to AI. The rest stay blank for the next run.
 
-- **How it resumes:** each log in `logs/runs/` lists the weeks searched, the weeks finished and the dollars spent. Never delete a backfill log: the caps and the resume point depend on it.
-- **`weeks_left`** in the log says how many weeks remain. At 0, the backfill is finished.
-- **An unfinished week** is searched once more, for example when the money ran out before each layoff was checked. After 2 tries it is dropped, with the warning `backfill_given_up`. A search that failed doesn't count as a try.
-- **If a run's commit fails,** its spending and progress are not counted. The Claude Console limit is the backstop.
-
-**`seeds`** checks up to 10 rows of the [Seeds table](#the-seeds-table) that have no `Result`.
-
-- **Fill in** `Company` as the page writes it, `Layoff URL` and `Layoff Announced`. `US Employees Cut` is needed only if the page gives several US figures.
-- **A seed needs a US headcount.** Code accepts a number only if words next to it place it in the US or a US state, such as "300 jobs in Ohio". Confirm the figure in review: code can misread a sentence.
+- **Fill in** `Company` as the page writes it, `Layoff URL` and `Layoff Announced`. Fill in `Employees Cut` if the page gives several numbers, a range or an upper limit.
+- **Which pages count:** the company's own site, a filing, a press-release wire, or a [listed news outlet](#which-sites-count).
+- **Lead lists are for reading only.** Never link a seed to a layoff tracker or list. Find the company's own page or a listed outlet, and link to that. TechCrunch's terms don't allow automated reading, so the code never opens it.
+- **A seed may look again** at a layoff that the pipeline already looked at, but not at a published one. If `Entries` still has a record for the layoff, that record is not changed. Delete it first to get a new one.
 - **For a WARN notice,** link to the state's own page. The code then looks for the company in the files of the six states it reads, within 14 days of your date, and uses the state's date and number. It can't read PDFs, or notices from other states. Washington's list has only the newest notices.
 - **Never name a company in a workflow input, a commit or an issue** before it is published. The table is private, and this repo is not.
 
@@ -297,16 +316,23 @@ gh workflow run backfill.yml -f mode=seeds
 | --- | --- |
 | `sent to review` | It is in `Entries` as `Pending` |
 | `added to a record that already waits for review` | It is in that record's `Reviewer Notes` |
-| `no US figure` | The page has no US number of job cuts, or only a worldwide one. Nothing was stored |
-| `already looked at...` | The company and month are in `data/seen.csv` |
-| `no human-first statement found`, or `statement ...` | The layoff was fine, but there is no usable statement |
+| `already has a record in Airtable...` | A record for the company and month exists, and was left alone |
+| `already published...` | The company and month are in `data/entries.csv` |
+| `no clear figure on the page...` | Fill in `Employees Cut`, exactly as the page gives it |
+| `no link to AI found` | The layoff was fine, but Claude found no quote that fits |
+| `AI quote refused...`, `AI quote page failed...` or `second check refused...` | A quote was found, but it failed a check |
 | Blank after a run | Not reached, or a request failed. The next run tries again |
 | Anything else | What to fix in the row, or why the page can't be used |
 
-To try a seed again after a page or format problem, fix the row and clear its `Result`.
+To try a seed again, fix the row and clear its `Result`.
+
+- **Never delete a backfill log.** The caps count the dollars in the logs. If a run's commit fails, its spending is not counted, and the Claude Console limit is the backstop.
+
+**The `weeks` mode is paused** (`BACKFILL_WEEKS_PAUSED` in `src/config.py`). It searched past weeks for layoffs, and 4 of its 52 weeks were done with the old entry rule. To start it again, a maintainer must approve the cost, turn the setting off, add `weeks` to the options in `backfill.yml`, and decide how to search those 4 weeks again: the logs list them as done.
 
 | In `errors` | Meaning |
 | --- | --- |
+| `backfill_refused: the weeks mode is paused` | See above |
 | `backfill_refused: the spending cap...` | This month's cap or the $5 total is used up |
 | `backfill_refused: it could pass the monthly Airtable limit` | Try again later in the month, or next month |
 | `setup_failed: HistoryError` | A log in `logs/runs/` can't be read, so past spending is unknown. Restore it from git |
@@ -321,6 +347,7 @@ A failed scheduled run [emails](https://docs.github.com/en/actions/concepts/work
 | Any other WARN failure, including New York's source check | WARN date gaps, missing EDGAR days |
 | Claude sign-in, a request or a search fails, for discovery too | A spending cap was reached, or discovery ran out of time (`discovery_incomplete`) |
 | Airtable fails, or a candidate breaks the entry rules | Invalid model answer (`discovery_invalid_answer` for discovery), or a page `failed` or `unreachable` |
+| A recent run log can't be read (`logs_unreadable`) | The second check gave no usable answer (`second_check_unusable`). The layoff is tried again |
 | `data/seen.csv` is malformed, or a file can't be written | Single bad rows skipped |
 | The export refuses a record or stops | Cleanup warnings, such as 800 or more records |
 
@@ -344,11 +371,15 @@ A state that stays down sends an email after every run until it is fixed or remo
 
 Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` shows how many layoffs reached each step and `reasons` says why some stopped.
 
-- **`waiting`** is how many new layoffs were not searched, because of the caps or a failure. They are tried again until they leave the look-back window: 3 days for discovery, 7 for SEC filings, 45 for WARN notices.
+- **`waiting`** is how many new layoffs were not finished, because of the caps or a failure. They are tried again until they leave the look-back window: 3 days for discovery, 7 for SEC filings, 45 for WARN notices.
 - **`discovery_...`** counts what became of Claude's leads: `found` in its answer, `invalid`, `refused` because the page didn't support them, `unreachable`, `unchecked`, and `leads` that passed.
 - **`merged_into_pending`** counts new layoffs that were added to a record already waiting for review.
-- **Search order:** newly announced layoffs first, then 8-Ks that give only a percentage, then the largest headcount.
-- **`edgar_no_clear_headcount`** counts 8-Ks skipped because their text has no single clear headcount or percentage.
+- **`ai_quotes_found`, `no_ai_quote`** count the results of the AI evidence search.
+- **`second_check_confirmed`, `..._lowered`, `..._rejected`, `..._unusable`** count the second check's answers, for both kinds of quote.
+- **`verified`, `needs_review`, `failed`, `unreachable`** count page checks, also for both kinds.
+- **`edgar_days_done`** lists the days of SEC filings that need no more work. The next runs skip them.
+- **Search order:** layoffs whose announcement mentions AI first, then newly announced ones, then those that give only a percentage, then the largest. A WARN notice with no other source comes last, because notices don't give a reason.
+- **`edgar_no_clear_headcount`** counts Item 2.05 filings skipped because their text has no single clear headcount or percentage.
 - **To see names,** do a dry run on your own computer.
 
 ## 7. Coverage
@@ -359,21 +390,54 @@ Each run writes `logs/runs/<UTC time>-<job>.json`. In a pipeline log, `counts` s
 
 | Source | What it covers |
 | --- | --- |
-| SEC filings | Form 8-K with Item 2.05 (costs of exit or layoffs), if the text gives one clear headcount or percentage |
+| SEC filings | Form 8-K with Item 2.05 (costs of exit or layoffs), if the text gives one clear headcount or percentage. Form 8-K with Item 2.02, 7.01 or 8.01, and Form 6-K from foreign companies, only if one sentence gives the size of a new layoff. Their press releases (EX-99) are read too |
 | WARN notices | Texas, Illinois, North Carolina, Washington and New York. California too, when its site doesn't block us |
-| Discovery search | Layoffs of 100 or more employees, or 5% or more of the workforce, in any state, announced in the last 3 days by the company or reported by major news |
+| Discovery search | Layoffs of 100 or more employees, or 5% or more of the workforce, anywhere in the world, announced in the last 3 days. It looks for layoffs linked to AI first |
 
-An entry also needs a human-first statement from the 12 months before the layoff was announced. A layoff without one is not published.
+**Some layoffs are added by hand.** A maintainer can list a known layoff as a seed. It passes the same checks and review as any other, but a person chose it. The searches also look for a link to AI on purpose. So the tracker is not a random sample, and its rows can't be used to work out how many layoffs are linked to AI.
 
-A human-first statement is the company or a named executive saying that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI or automation. Claims about how training works, safety, quality, products or hiring don't count unless the quoted words also say that. **Code can't check this, so judge it for every candidate.**
+### What makes an entry
 
-**Some layoffs are added by hand.** A maintainer can list a known layoff as a seed. It passes the same kind of checks and review as any other, and needs a US headcount, but a person chose it. The one-time backfill also looks for layoffs from December 25, 2025 to December 23, 2026. So the tracker is not a random sample, and its rows can't be used to work out how common this is.
+A layoff is listed only with a link to AI, in the company's own words:
+
+| `AI Link` | The company or a named executive says that | When |
+| --- | --- | --- |
+| `AI cited` | The cuts are because of AI, automation or agents, or AI will do work that the people losing their jobs did | Within about 3 months (92 days) before or after the announcement |
+| `AI in context` | The company has a plan to move to, or invest in, AI, automation or agents | The same |
+
+- **These never count:** reported AI spending, AI products for customers, risk warnings, general opinions about AI, and what analysts, journalists or unnamed sources think.
+- **Earnings calls count** if the company publishes the transcript or a listed outlet quotes a named executive. The quote must be on that page word for word.
+- **Quotes are at most 14 words** and are checked on the page by code.
+- **A people-first statement is optional.** It is the company or a named executive saying, in the 12 months before the announcement, that it values its employees or their jobs: people first, job security, growing careers, investing in its workforce, or not replacing people with AI. Claims about how training works, safety, quality, products or hiring don't count.
+
+**Each quote is checked three times:** by code, by a second model, and by you. **You decide.** The first two can be wrong about meaning, so read the page for every candidate.
+
+### Which sites count
+
+Each URL must be on the company's own site, sec.gov, a press-release wire, a state's WARN page, or one of the news outlets in `MAJOR_OUTLETS` in `src/config.py`. Adding an outlet needs maintainer approval. The code decides from the address:
+
+- **A site named like the company** counts as its own, but gets a CHECK line in `Reviewer Notes` unless the names match exactly.
+- **An outlet on the list may still block us.** Then its page can't be checked, and it isn't used.
+- **Never read:** the sites in `NO_FETCH_DOMAINS`, now only TechCrunch, whose terms don't allow automated reading.
+
+### What the site says
+
+The site shows what companies said. It never says that AI caused a layoff.
+
+| Entry | Words on the site |
+| --- | --- |
+| `AI cited` | "Linked the cuts to AI" |
+| `AI in context`, from the same announcement | "Mentioned AI alongside the cuts" |
+| `AI in context`, from another date | "Mentioned AI N weeks before the cuts", or "after the cuts" |
+| Scope | "400 worldwide", "536 in the US" |
+| Footer | "We show what each company said. We don't claim that AI caused any layoff." |
 
 ### What can be missed
 
-- **Older layoffs.** A web search finds recent news better than old news, and old pages can be gone or behind a paywall.
-
-- **Small layoffs outside the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
+- **Links to AI that we don't find.** Two searches per layoff can miss a quote, and many companies give no reason. A missing layoff doesn't mean that AI played no part.
+- **Quotes behind a paywall, in a PDF or in a video.** Code can't read them, so they are not used.
+- **Older layoffs.** A web search finds recent news better than old news, and old pages can be gone.
+- **Small layoffs outside the US and the covered states.** There, only an SEC filing or the discovery search can find a layoff, and discovery ignores those under 100 employees and 5%.
 - **California layoffs, while its site blocks us,** unless an SEC filing or the discovery search finds them.
 - **Layoffs that the search doesn't surface.** A web search doesn't return everything, and it only looks back 3 days.
 - **Pages that block us.** If we can't read a page, we can't check it, so we don't use it. We never disguise the client.
@@ -461,14 +525,35 @@ The collector reads free, public files from six states:
 
 ### Discovery search
 
-`src/discover.py` sends one Claude request per run, before the statement searches. It looks for layoffs of 100 or more employees, or 5% or more of the workforce, announced in the last 3 days.
+`src/discover.py` sends one Claude request per run, before the other searches. It looks for layoffs of 100 or more employees, or 5% or more of the workforce, announced anywhere in the last 3 days. The morning run looks for layoffs linked to AI and at technology companies. The evening run looks at other industries and at companies outside the US.
 
 - **Claude's answer is only a lead.** Code fetches the page and keeps the lead only if the company name is on it, and the number is in a sentence about job cuts. A number that is not on the page is dropped.
-- **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`.
-- **`Layoff Source` comes from the address:** a press-release wire, sec.gov, or a site named exactly after the company is `Company statement`. Everything else is `News`, including a company site with a shorter name than the company's. Correct it by hand if needed.
+- **Which page is used:** the company's own page or a press-release wire first, then news. The other page is listed in `Reviewer Notes`. [Other sites](#which-sites-count) are refused.
+- **`Scope`** comes from the words next to the number. If they don't say, it is Claude's answer. It is always flagged, and `Reviewer Notes` names the country for `Outside US`.
 - **Always check a `News` entry:** approve it only if the article credits the number to the company, a named executive or a filing. The note says so every time.
-- **Dates and numbers:** `Layoff Announced` and `Layoff Date` are both the day of the announcement, and the number may be worldwide. Both are always flagged.
+- **Dates and numbers:** `Layoff Announced` and `Layoff Date` are both the day of the announcement, so the date is always flagged.
 - **Limits:** 10 layoffs and 4 minutes of page checks per run. A page that blocks us is only counted. The layoff can be found again, perhaps on another page, until it is 3 days old.
+
+### AI evidence and the second check
+
+For each layoff, `src/evidence.py` asks Haiku for one quote that links the company to AI. It gets the announcement's text first, if code has read it, and can then make 2 searches. A WARN notice has no such text. Code checks the date, the length, the site, and that the quote is on the page word for word.
+
+`src/second_check.py` then asks Sonnet, which sees the quote and up to 12,000 characters of its page and of the announcement, but not Haiku's label.
+
+| Sonnet says | What happens |
+| --- | --- |
+| The same label, or a stronger one | Haiku's label stays |
+| A weaker label | The weaker one is used, and `Reviewer Notes` says so |
+| No link to AI, out of context, or not said by the company | The layoff is dropped |
+| Nothing usable | Nothing is created, and the layoff is tried again |
+
+**It can only lower a label or drop a layoff, never raise one.** People-first statements get the same kind of check. If one fails it, the entry goes ahead without the statement, and `Reviewer Notes` says why.
+
+### SEC filings
+
+- **Each day of filings is read once.** An ordinary day took about 2.5 minutes in December 2026, and a busy one about 10. That is why `pipeline.yml` may run for 150 minutes.
+- **A day is read again** if one of its layoffs is still waiting.
+- **Old layoffs are ignored:** results often repeat them, so a sentence with an earlier date or words such as "last year" doesn't count. This can also drop a new layoff.
 
 ### One layoff, several sources
 
@@ -486,7 +571,7 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 
 ### Source page checks
 
-`src/verify.py` fetches each statement's page and checks it with fixed rules. It uses no account, key or paid service. Its limits are in `src/config.py`:
+`src/verify.py` fetches each quote's page and checks it with fixed rules. It uses no account, key or paid service. Its limits are in `src/config.py`:
 
 | Limit | Value | Setting |
 | --- | --- | --- |
@@ -501,16 +586,16 @@ The Candidate ID uses the company and month, so an announcement and a later WARN
 | `verified` | The quote and company name are on the page |
 | `failed` | The quote is not on the page, or the URL is not safe or allowed to fetch |
 | `unreachable` | No complete, readable page could be fetched, so nothing was checked |
-| `needs_review` | A person must check it: the source is a PDF, the company name is not on the page, or the page redirected to a different domain |
+| `needs_review` | A person must check it: the company name is not on the page, or the page redirected to a different domain |
 
-- **What reaches Airtable:** `verified` and `needs_review` results can become `Pending` candidates, with any review reason in `Reviewer Notes`. `failed` and `unreachable` results are only logged.
-- **The statement's date:** if it is not on the page, `Reviewer Notes` has a CHECK line. Claude gave the date, so confirm it by hand.
+- **What reaches Airtable:** `verified` and `needs_review` results go on to the second check, with any review reason in `Reviewer Notes`. If the AI quote is `failed` or `unreachable`, the layoff is dropped. If the people-first statement is, the entry goes ahead without it.
+- **The quote's date:** if it is not on the page, `Reviewer Notes` has a CHECK line. Claude gave the date, so confirm it by hand.
 - **End of the quote:** one comma or semicolon at the end is removed before the check. Nothing else in the quote is changed.
-- **Meaning is not checked:** code can't tell who said the quote, or whether the text around it changes its meaning. A reviewer must read the page, even for a `verified` result.
+- **Meaning is not checked here:** code can't tell who said the quote, or whether the text around it changes its meaning. The [second check](#ai-evidence-and-the-second-check) looks at that, and a reviewer must still read the page.
 - **Pages built with JavaScript:** only the HTML that the server sends is read. A quote that a script adds later is marked `failed`. So is a page that shows a bot check instead of the article.
 - **Hidden text:** styles are not applied, so text that the page hides with CSS counts as being on the page.
 - **Sites that block bots:** these are `unreachable`. Never disguise the client to get past a block.
-- **PDFs:** the standard library can't read their text reliably, so they are never checked.
+- **PDFs:** the standard library can't read their text reliably, so a quote from a PDF is never used.
 - **Company names:** the full name must appear, apart from a legal ending such as Inc or LLC. Names with a site or "DBA" added, which some WARN notices have, usually need review.
 - **Domains:** `www.` is ignored, and a domain matches its own subdomains. Two different subdomains, such as `news.` and `ir.`, count as different domains and need review.
 - **Private addresses:** a site is refused if any of its addresses is not public. The blocked ranges are listed in `BLOCKED_NETWORKS`.

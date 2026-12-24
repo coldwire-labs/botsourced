@@ -18,6 +18,7 @@ from src import (
     match,
     public_files,
     run,
+    sites,
     verify,
 )
 from src.backfill import History, Seed, SeedError
@@ -30,11 +31,11 @@ from tests.test_airtable import (
     http_error,
     record_id,
 )
+from tests.fake_claude import FakeClaude
 
 NOW = datetime(2026, 12, 24, 15, tzinfo=UTC)
 TODAY = NOW.date()
-QUOTE = "Our people are the heart of Zanzibarium"
-PAGE_URL = "https://news.example.com/acme"
+PAGE_URL = "https://www.reuters.com/acme"
 US_PAGE = "<p>Acme Rockets will cut 1,500 jobs worldwide, including 300 in the U.S.</p>"
 NOTHING = History(Decimal(0), Decimal(0), 0, Counter(), frozenset())
 NEWEST = [week.start.isoformat() for week in backfill.all_weeks()[:5]]
@@ -55,27 +56,25 @@ def test_the_weeks_cover_a_year_without_gaps() -> None:
 def test_the_agreed_caps() -> None:
     assert config.BACKFILL_MAX_DOLLARS == 5
     assert config.BACKFILL_MAX_DOLLARS_PER_RUN == Decimal("0.50")
-    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("2.50")
-    assert config.BACKFILL_MONTH_DOLLARS == {"2026-12": 5}
+    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("1.80")
+    assert config.BACKFILL_WEEKS_PAUSED
     assert config.AIRTABLE_MAX_REQUESTS_PER_MONTH == 900
 
 
 @pytest.mark.parametrize(
-    ("total", "month", "now", "left"),
+    ("total", "month", "left"),
     [
-        ("0", "0", NOW, "0.50"),
-        ("4.80", "4.80", NOW, "0.20"),
-        ("5.05", "5.05", NOW, "-0.05"),
-        ("2.60", "2.60", NOW, "0.50"),
-        ("2.60", "2.60", datetime(2027, 1, 9, tzinfo=UTC), "-0.10"),
-        ("2.60", "2.40", datetime(2027, 1, 9, tzinfo=UTC), "0.10"),
-        ("4.90", "0", datetime(2027, 1, 9, tzinfo=UTC), "0.10"),
-        ("0", "2.50", datetime(2027, 12, 9, tzinfo=UTC), "0.00"),
+        ("0", "0", "0.50"),
+        ("0.2626", "0.2626", "0.50"),
+        ("1.60", "1.60", "0.20"),
+        ("1.85", "1.85", "-0.05"),
+        ("4.90", "0", "0.10"),
+        ("5.05", "0", "-0.05"),
     ],
 )
-def test_dollars_left(total: str, month: str, now: datetime, left: str) -> None:
+def test_dollars_left(total: str, month: str, left: str) -> None:
     history = History(Decimal(total), Decimal(month), 0, Counter(), frozenset())
-    assert backfill.dollars_left(history, now) == Decimal(left)
+    assert backfill.dollars_left(history) == Decimal(left)
 
 
 def test_scheduled_calls_left() -> None:
@@ -157,7 +156,7 @@ def seed_fields(**changes: Any) -> dict[str, Any]:
 
 
 def test_a_valid_seed() -> None:
-    fields = seed_fields(Company=" Acme  Rockets ", **{"US Employees Cut": 300})
+    fields = seed_fields(Company=" Acme  Rockets ", **{"Employees Cut": 300})
     seed = backfill.parse_seed(fields, TODAY)
     assert seed == Seed("Acme Rockets", PAGE_URL, date(2026, 3, 2), 300)
 
@@ -172,12 +171,14 @@ def test_a_valid_seed() -> None:
         ({"Layoff URL": "http://example.com"}, "Layoff URL is http"),
         ({"Layoff URL": "https://127.0.0.1/"}, "Layoff URL host is not a public"),
         ({"Layoff URL": "https://x.com/acme"}, "Layoff URL is social media"),
+        ({"Layoff URL": "https://techcrunch.com/list"}, "Layoff URL: site is not the company"),
+        ({"Layoff URL": "https://blog.example.com/a"}, "Layoff URL: site is not the company"),
         ({"Layoff Announced": None}, "Layoff Announced is missing"),
         ({"Layoff Announced": 5}, "Layoff Announced is missing or not a date"),
         ({"Layoff Announced": "2026-12-25"}, "Layoff Announced is in the future"),
-        ({"US Employees Cut": 0}, "US Employees Cut is not"),
-        ({"US Employees Cut": 1.5}, "US Employees Cut is not"),
-        ({"US Employees Cut": True}, "US Employees Cut is not"),
+        ({"Employees Cut": 0}, "Employees Cut is not"),
+        ({"Employees Cut": 1.5}, "Employees Cut is not"),
+        ({"Employees Cut": True}, "Employees Cut is not"),
     ],
 )
 def test_bad_seeds_say_what_is_wrong(changes: dict[str, Any], reason: str) -> None:
@@ -205,26 +206,45 @@ def check(html: str | None, employees: int | None = None, url: str = PAGE_URL) -
     return backfill.check_seed_page(seed, verify.Page(url, html))
 
 
-def test_the_us_figure_is_used_and_flagged() -> None:
-    for employees in (None, 300):
-        found = check(US_PAGE, employees)
-        assert (found.employees, found.source) == (300, "News")
-        text = "\n".join(found.notes)
-        assert discover.NEWS_CHECK in text and "including 300 in the U.S." in text
-        assert "Layoff Announced was typed by hand" in text
-    assert "typed by hand" not in "\n".join(check(f"{US_PAGE}<p>March 2, 2026</p>").notes)
+TWO_NUMBERS = "<p>Acme Rockets cut 90 jobs in Ohio and 60 jobs in Iowa.</p>"
+WORLD_PAGE = "<p>Acme Rockets will cut 1,500 jobs worldwide, or 5% of its workforce.</p>"
+
+
+@pytest.mark.parametrize("employees", [None, 1500])
+def test_the_figure_is_used_as_the_company_states_it(employees: int | None) -> None:
+    found = check(WORLD_PAGE, employees)
+    assert (found.employees, found.workforce_fraction) == (1500, 0.05)
+    assert (found.source, found.scope) == ("News", "Worldwide")
+    assert "1,500 jobs worldwide" in found.text
+    text = "\n".join(found.notes)
+    assert sites.NEWS_CHECK in text and "The number is taken to be for: Worldwide." in text
+    assert "Layoff Announced was typed by hand" in text
+    assert "typed by hand" not in "\n".join(check(f"{WORLD_PAGE}<p>March 2, 2026</p>").notes)
+
+
+def test_a_us_figure_gets_the_us_scope() -> None:
+    assert (check(US_PAGE, 300).scope, check(US_PAGE, 1500).scope) == ("US", "Worldwide")
+
+
+def test_a_percentage_is_enough_for_a_seed() -> None:
+    found = check("<p>Acme Rockets will cut 12% of its workforce.</p>")
+    assert (found.employees, found.workforce_fraction) == (None, 0.12)
+
+
+def test_an_upper_limit_must_be_typed_and_is_flagged() -> None:
+    page = "<p>Acme Rockets will cut up to 300 jobs.</p>"
+    with pytest.raises(SeedError, match="no clear figure"):
+        check(page)
+    assert "a range or an upper limit" in "\n".join(check(page, 300).notes)
 
 
 @pytest.mark.parametrize(
     ("html", "employees", "reason"),
     [
-        ("<p>Acme Rockets will cut 1,500 jobs worldwide.</p>", None, "no US figure"),
-        ("<p>Acme Rockets will cut 1,500 jobs worldwide.</p>", 1500, "no US figure"),
-        (US_PAGE, 1500, "no US figure"),
-        ("<p>Acme Rockets will cut jobs.</p>", None, "no US figure"),
-        (US_PAGE, 400, "US Employees Cut is not on the page"),
-        ("<p>Acme Rockets cut 90 jobs in Ohio and 60 jobs in Iowa.</p>", None, "is not clear"),
-        ("<p>Acme Rockets will cut up to 300 jobs in Ohio.</p>", None, "is not clear"),
+        (TWO_NUMBERS, None, "no clear figure on the page"),
+        ("<p>Acme Rockets will cut jobs.</p>", None, "no clear figure on the page"),
+        (US_PAGE, 400, "Employees Cut is not on the page"),
+        ("<p>Acme Rockets has 1,500 employees and will cut jobs.</p>", 1500, "is not on the page"),
         ("<p>Acme Rockets cut 40 jobs in Ohio.</p>", None, "under the size limit"),
         ("<p>Beta Boats cut 300 jobs in Ohio.</p>", None, "company name is not on the page"),
         (None, 300, "page is a PDF"),
@@ -256,33 +276,22 @@ class World:
         self.seen.write_text(f"{public_files.SEEN_HEADER}\n")
         self.found: dict[str, Any] = {}
         self.weeks: list[str] = []
-        self.caps: list[dict[str, Any]] = []
-        self.searched: list[str] = []
+        self.claude = FakeClaude([])
         self.pages: dict[str, Any] = {}
+        self.published: set[str] = set()
         self.warn = collect_warn.CollectResult()
         self.warn_windows: list[tuple[date, date]] = []
-        self.answer: Any = lambda events: match.MatchResult(
-            statements=[self.statement(event) for event in events], dollars=Decimal("0.0300")
-        )
         self.airtable = FakeAirtable()
 
-    @staticmethod
-    def statement(event: match.LayoffEvent) -> match.Statement:
-        day = event.layoff_announced - timedelta(days=60)
-        return match.Statement(event, QUOTE, "https://www.example.com/s", day, "Jo, CEO", 0.8)
-
-    def discover(self, matcher: Any, end: date, start: date) -> discover.DiscoveryResult:
+    def discover(
+        self, matcher: Any, end: date, start: date, focus: str
+    ) -> discover.DiscoveryResult:
         assert (end - start).days == 6
         self.weeks.append(start.isoformat())
         given = self.found.get(start.isoformat(), [])
         if isinstance(given, discover.DiscoveryResult):
             return given
         return discover.DiscoveryResult(found=given, searches=4, dollars=Decimal("0.0490"))
-
-    def find(self, events: Any) -> match.MatchResult:
-        found = list(events)
-        self.searched += [event.company for event in found]
-        return self.answer(found)
 
     def collect_warn(self, start: date, end: date) -> collect_warn.CollectResult:
         self.warn_windows.append((start, end))
@@ -308,7 +317,7 @@ class World:
         run.run_backfill(report, mode, self.logs, self.seen)
         text = public_files.format_log(report.to_log())
         public_files.check_log(text, BACKFILL)
-        for name in ("Acme", "Zanzibarium", "example.com"):
+        for name in ("Acme", "Zanzibarium", "example.com", "reuters"):
             assert name not in text
         (self.logs / public_files.log_name(BACKFILL, now)).write_text(text)
         return json.loads(text)
@@ -323,11 +332,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("AIRTABLE_TOKEN", TOKEN)
     monkeypatch.setenv("AIRTABLE_BASE_ID", "appFAKEFAKEFAKE00")
 
-    class FakeMatcher:
-        def __init__(self, **caps: Any) -> None:
-            world.caps.append(caps)
-
-        match = staticmethod(world.find)
+    world.claude.install(monkeypatch)
+    monkeypatch.setattr(airtable, "read_committed_ids", lambda: world.published)
 
     class FakePages:
         def get(self, url: str) -> verify.Page:
@@ -336,14 +342,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
                 raise page
             return verify.Page(url, page)
 
-    monkeypatch.setattr(match, "Matcher", FakeMatcher)
     monkeypatch.setattr(discover, "discover", world.discover)
     monkeypatch.setattr(verify, "PageClient", FakePages)
-    monkeypatch.setattr(
-        verify,
-        "verify",
-        lambda item: verify.Verification(item, verify.Status.VERIFIED, "", item.url, NOW, True),
-    )
     monkeypatch.setattr(collect_warn, "collect", world.collect_warn)
 
     def client(credentials: Any, cap: int) -> airtable.AirtableClient:
@@ -361,6 +361,19 @@ def layoff(company: str, day: str, employees: int = 500) -> discover.Discovery:
     )
 
 
+def test_the_weeks_mode_is_paused(world: World) -> None:
+    log = world.go()
+    assert log["errors"] == ["backfill_refused: the weeks mode is paused"]
+    assert world.weeks == world.claude.caps == world.airtable.requests == []
+
+
+@pytest.fixture
+def resumed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The weeks mode as it would work if a maintainer turned it on again."""
+    monkeypatch.setattr(config, "BACKFILL_WEEKS_PAUSED", False)
+
+
+@pytest.mark.usefixtures("resumed")
 def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> None:
     world.found[NEWEST[1]] = [layoff("Acme Rockets", NEWEST[1])]
     log = world.go()
@@ -371,38 +384,38 @@ def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> 
     assert (row["Status"], row["Layoff Announced"]) == ("Pending", NEWEST[1])
     assert world.seen_ids() == {row["Candidate ID"]}
     # Each week, and then the statements, get a new sign-in and only what is left to spend.
-    assert [caps["max_dollars"] for caps in world.caps[:2]] == [Decimal("0.50"), Decimal("0.4510")]
-    assert world.caps[4] == {"max_dollars": Decimal("0.3040"), "max_companies": 10}
+    caps = [caps["max_dollars"] for caps in world.claude.caps]
+    assert caps[:2] == [Decimal("0.50"), Decimal("0.4510")]
+    assert world.claude.caps[4] == {"max_dollars": Decimal("0.3040")}
     assert log["airtable_calls"] <= 7
     world.weeks.clear()
     world.go(now=NOW + timedelta(hours=1))
     assert world.weeks[0] == NEWEST[4]
 
 
+@pytest.mark.usefixtures("resumed")
 def test_many_leads_stop_the_run_from_searching_more_weeks(world: World) -> None:
     world.found[NEWEST[0]] = [layoff(f"Acme {n}", NEWEST[0]) for n in range(8)]
     log = world.go()
     assert log["weeks_searched"] == log["weeks_done"] == NEWEST[:1]
-    # All 8 are created, not just the 5 of a scheduled run.
+    # All 8 are handled, not just the 4 of a scheduled run.
     assert log["counts"]["created"] == 8
 
 
+@pytest.mark.usefixtures("resumed")
 def test_an_unfinished_week_is_tried_twice(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme One", NEWEST[0]), layoff("Acme Two", NEWEST[0], 400)]
-    world.answer = lambda events: match.MatchResult(
-        statements=[world.statement(events[0])],
-        not_searched=[match.Problem(event, "cap") for event in events[1:]],
-        dollars=Decimal("0.0300"),
-    )
+    world.claude.cost = Decimal("0.25")  # Room for one of them.
     first = world.go()
     assert NEWEST[0] in first["weeks_searched"] and NEWEST[0] not in first["weeks_done"]
     assert first["weeks_left"] == 49
     # The second try skips the finished layoff and handles the other one.
     second = world.go(now=NOW + timedelta(hours=1))
-    assert world.searched == ["Acme One", "Acme Two", "Acme Two"]
+    assert world.claude.searched == ["Acme One", "Acme Two"]
     assert second["weeks_done"][0] == NEWEST[0]
 
 
+@pytest.mark.usefixtures("resumed")
 def test_a_week_is_given_up_after_two_tries(world: World) -> None:
     bad = discover.DiscoveryResult(warnings=["discovery_invalid_answer"], dollars=Decimal("0.04"))
     world.found[NEWEST[0]] = bad
@@ -415,6 +428,7 @@ def test_a_week_is_given_up_after_two_tries(world: World) -> None:
     assert NEWEST[0] not in world.weeks
 
 
+@pytest.mark.usefixtures("resumed")
 def test_a_failed_search_stops_the_run_and_is_not_a_try(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme Rockets", NEWEST[0])]
     world.found[NEWEST[1]] = discover.DiscoveryResult(failure="APITimeoutError", dollars=Decimal(0))
@@ -424,6 +438,7 @@ def test_a_failed_search_stops_the_run_and_is_not_a_try(world: World) -> None:
     assert (log["exit_code"], log["counts"]["created"]) == (1, 1)
 
 
+@pytest.mark.usefixtures("resumed")
 def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme Rockets", NEWEST[0])]
     world.airtable.faults = [http_error(403)] * 9
@@ -432,11 +447,12 @@ def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
     assert world.seen_ids() == set()
 
 
+@pytest.mark.usefixtures("resumed")
 @pytest.mark.parametrize("mode", backfill.MODES)
 @pytest.mark.parametrize(
     ("before", "error"),
     [
-        ({"dollars": "4.9500"}, "spending cap"),
+        ({"dollars": "1.7500"}, "spending cap"),
         ({"airtable_calls": 890}, "monthly Airtable limit"),
     ],
 )
@@ -447,9 +463,10 @@ def test_limits_stop_a_run_before_it_does_anything(
     world.add_seed()
     log = world.go(mode)
     assert log["exit_code"] == 1 and error in log["errors"][0]
-    assert world.weeks == world.caps == world.airtable.requests == []
+    assert world.weeks == world.claude.caps == world.airtable.requests == []
 
 
+@pytest.mark.usefixtures("resumed")
 def test_finished_weeks_are_not_an_error(world: World) -> None:
     done = [week.start.isoformat() for week in backfill.all_weeks()]
     write_log(world.logs, NOW - timedelta(hours=1), weeks_searched=done, weeks_done=done)
@@ -458,6 +475,7 @@ def test_finished_weeks_are_not_an_error(world: World) -> None:
     assert log["warnings"] == ["backfill_finished: no weeks are left"]
 
 
+@pytest.mark.usefixtures("resumed")
 def test_a_damaged_log_stops_the_run(world: World) -> None:
     (world.logs / "x.json").write_text("{")
     report = run.Report(BACKFILL, NOW)
@@ -468,12 +486,12 @@ def test_a_damaged_log_stops_the_run(world: World) -> None:
 
 def test_a_seed_goes_to_review_and_only_its_result_changes(world: World) -> None:
     world.pages[PAGE_URL] = US_PAGE
-    row = world.add_seed()
+    row = world.add_seed(**{"Employees Cut": 1500})
     before = dict(row)
     log = world.go("seeds")
     assert row == before | {"Result": "sent to review"}
     (entry,) = world.rows()
-    assert (entry["Status"], entry["Employees Cut"]) == ("Pending", 300)
+    assert (entry["Status"], entry["Employees Cut"]) == ("Pending", 1500)
     assert "Added by hand in the Seeds table" in entry["Reviewer Notes"]
     assert (log["seeds_read"], log["seeds_answered"], log["weeks_searched"]) == (1, 1, [])
     assert world.warn_windows == []
@@ -481,13 +499,44 @@ def test_a_seed_goes_to_review_and_only_its_result_changes(world: World) -> None
     assert world.go("seeds", NOW + timedelta(hours=1))["seeds_read"] == 0
 
 
-def test_a_worldwide_number_goes_nowhere(world: World) -> None:
-    world.pages[PAGE_URL] = "<p>Acme Rockets will cut 1,500 jobs worldwide.</p>"
-    row = world.add_seed(**{"US Employees Cut": 1500})
+def test_a_page_without_a_clear_number_goes_nowhere(world: World) -> None:
+    world.pages[PAGE_URL] = TWO_NUMBERS
+    row = world.add_seed()
     log = world.go("seeds")
-    assert row["Result"] == "no US figure"
-    assert world.rows() == [] and world.seen_ids() == set() and world.caps == []
-    assert (log["exit_code"], log["reasons"]) == (0, {"seed: no US figure": 1})
+    assert row["Result"] == "no clear figure on the page. Fill in Employees Cut"
+    assert world.rows() == [] and world.seen_ids() == set() and world.claude.caps == []
+    assert (log["exit_code"], log["reasons"]) == (0, {f"seed: {row['Result']}": 1})
+
+
+def test_a_seed_may_look_again_at_a_layoff_seen_before(world: World) -> None:
+    identifier = airtable.candidate_id("Acme Rockets", date(2026, 3, 2))
+    before = public_files.format_seen({identifier: "2026-12-01", "a" * 32: "2026-12-02"})
+    world.seen.write_text(before)
+    world.pages[PAGE_URL] = WORLD_PAGE
+    row = world.add_seed()
+    world.go("seeds")
+    assert row["Result"] == "sent to review" and len(world.rows()) == 1
+    # The list only ever grows, so the first date stays.
+    assert world.seen.read_text() == before
+
+
+def test_a_published_layoff_is_not_looked_at_again(world: World) -> None:
+    world.published = {airtable.candidate_id("Acme Rockets", date(2026, 3, 2))}
+    world.pages[PAGE_URL] = WORLD_PAGE
+    row = world.add_seed()
+    world.go("seeds")
+    assert row["Result"].startswith("already published") and world.claude.searched == []
+
+
+def test_a_record_that_exists_is_not_changed(world: World) -> None:
+    identifier = airtable.candidate_id("Acme Rockets", date(2026, 3, 2))
+    record = {"Status": "Rejected", "Candidate ID": identifier}
+    world.airtable.add(dict(record))
+    world.pages[PAGE_URL] = WORLD_PAGE
+    row = world.add_seed()
+    world.go("seeds")
+    assert row["Result"] == "already has a record in Airtable, which was not changed"
+    assert world.rows() == [record]
 
 
 def warn_notice(company: str = "Acme Rockets, Inc.", employees: int = 120) -> Notice:
@@ -518,37 +567,23 @@ def test_a_warn_notice_that_is_not_in_the_files(world: World) -> None:
 
 
 def test_other_results(world: World) -> None:
-    world.pages[PAGE_URL] = US_PAGE + US_PAGE.replace("Acme Rockets", "Beta Boats")
+    world.pages[PAGE_URL] = WORLD_PAGE + "<p>Beta Boats is a rival.</p>"
     first = world.add_seed()
     same = world.add_seed(Company="Acme Rockets Inc")
     other = world.add_seed(Company="Beta Boats")
     bad = world.add_seed(Company="Gamma Gears")
-    known = world.add_seed(Company="Beta Boats", **{"Layoff Announced": "2026-07-02"})
-    world.seen.write_text(
-        public_files.format_seen(
-            {airtable.candidate_id("Beta Boats", date(2026, 7, 2)): "2026-12-01"}
-        )
-    )
-    world.answer = lambda events: match.MatchResult(
-        statements=[world.statement(events[0])], not_found=events[1:], dollars=Decimal("0.05")
-    )
+    found = world.claude.ai
+    world.claude.ai = lambda event: None if event.company == "Beta Boats" else found(event)
     world.go("seeds")
-    results = [row["Result"] for row in (first, same, other, bad, known)]
-    assert sorted(results[:1] + results[2:3]) == [
-        "no human-first statement found",
-        "sent to review",
-    ]
-    assert results[0] == results[1]
-    assert results[3] == "company name is not on the page"
-    assert results[4].startswith("already looked at")
+    assert first["Result"] == same["Result"] == "sent to review"
+    assert other["Result"] == "no link to AI found"
+    assert bad["Result"] == "company name is not on the page"
 
 
 def test_a_seed_that_was_not_searched_stays_blank(world: World) -> None:
-    world.pages[PAGE_URL] = US_PAGE
+    world.pages[PAGE_URL] = WORLD_PAGE
     row = world.add_seed()
-    world.answer = lambda events: match.MatchResult(
-        failures=[match.Problem(events[0], "APITimeoutError")]
-    )
+    world.claude.ai = lambda event: match.RequestFailedError("APITimeoutError", False)
     assert world.go("seeds")["exit_code"] == 1
     assert "Result" not in row and world.seen_ids() == set()
 
@@ -563,11 +598,11 @@ def test_ten_seeds_a_run_and_empty_rows_are_skipped(world: World) -> None:
 
 def test_the_worst_seed_run_fits_its_cap(world: World) -> None:
     """Every request that can be repeated fails once, and the seed still gets its answer."""
-    world.pages[PAGE_URL] = US_PAGE
+    world.pages[PAGE_URL] = WORLD_PAGE
     row = world.add_seed()
     march = airtable.candidate_id("Beta Boats", date(2026, 2, 2))
     other = world.add_seed(Company="Beta Boats")
-    world.pages[PAGE_URL] += US_PAGE.replace("Acme Rockets", "Beta Boats")
+    world.pages[PAGE_URL] += "<p>Beta Boats is a rival.</p>"
     world.seen.write_text(public_files.format_seen({march: "2026-12-01"}))
     world.airtable.add({"Status": "Pending", "Candidate ID": march, "Layoff Source": "News"})
     failed = http_error(500)

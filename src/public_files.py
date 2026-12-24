@@ -54,19 +54,23 @@ SAFE_TEXT = re.compile(r"[A-Za-z0-9 _.,:;()%$'/-]{1,400}")
 SEEN_HEADER = "Candidate ID,First Seen"
 ENTRIES_COLUMNS = (
     config.FIELD_COMPANY,
-    config.FIELD_QUOTE,
-    config.FIELD_SPEAKER,
-    config.FIELD_STATEMENT_DATE,
-    config.FIELD_STATEMENT_URL,
+    config.FIELD_SCOPE,
     config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
     config.FIELD_WORKFORCE,
-    config.FIELD_GAP,
     config.FIELD_LAYOFF_URL,
     config.FIELD_LAYOFF_SOURCE,
-    config.FIELD_AI_CONFIRMED,
+    config.FIELD_AI_LINK,
+    config.FIELD_AI_QUOTE,
+    config.FIELD_AI_SPEAKER,
+    config.FIELD_AI_DATE,
     config.FIELD_AI_URL,
+    config.FIELD_QUOTE,
+    config.FIELD_SPEAKER,
+    config.FIELD_STATEMENT_DATE,
+    config.FIELD_STATEMENT_URL,
+    config.FIELD_GAP,
     config.FIELD_CANDIDATE_ID,
 )
 
@@ -93,14 +97,22 @@ COUNTS = (
     "merged_into_pending",
     "pending_notes_added",
     "waiting",
-    "statements_found",
-    "no_statement",
+    "ai_quotes_found",
+    "no_ai_quote",
     "invalid_answers",
     "claude_failures",
+    # Pages checked for both kinds of quote.
     "verified",
     "needs_review",
     "failed",
     "unreachable",
+    # The second check of both kinds of quote.
+    "second_check_confirmed",
+    "second_check_lowered",
+    "second_check_rejected",
+    "second_check_unusable",
+    "statement_searches",
+    "statements_used",
     "candidates",
     "created",
     "already_in_airtable",
@@ -117,7 +129,8 @@ SEARCH_KEYS = (
     "dollars",
 )
 JOB_KEYS = {
-    PIPELINE: SEARCH_KEYS,
+    # Days of SEC filings that need no more work, so that a later run doesn't read them again.
+    PIPELINE: (*SEARCH_KEYS, "edgar_days_done"),
     EXPORT: ("airtable_calls", "added", "withdrawn", "rejections", "row_count"),
     CLEANUP: ("airtable_calls", "rejected_deleted", "approved_deleted", "record_count"),
     # The weeks are first days. They say nothing about what was found.
@@ -204,21 +217,30 @@ def _check_entry(row: dict[str, str], place: str) -> None:
         _require(not FORMULA_START.match(cell), f"{place}: {name} could run as a formula")
     tests: dict[str, Callable[[str], object]] = {
         config.FIELD_COMPANY: bool,
-        config.FIELD_QUOTE: bool,
-        config.FIELD_SPEAKER: bool,
-        config.FIELD_STATEMENT_DATE: _is_date,
-        config.FIELD_STATEMENT_URL: HTTPS_URL.fullmatch,
+        config.FIELD_SCOPE: config.SCOPES.__contains__,
         config.FIELD_LAYOFF_ANNOUNCED: _is_date,
         config.FIELD_LAYOFF_DATE: _is_date,
         config.FIELD_EMPLOYEES: lambda cell: not cell or WHOLE_NUMBER.fullmatch(cell),
         config.FIELD_WORKFORCE: lambda cell: not cell or PERCENT.fullmatch(cell),
-        config.FIELD_GAP: WHOLE_NUMBER.fullmatch,
         config.FIELD_LAYOFF_URL: HTTPS_URL.fullmatch,
         config.FIELD_LAYOFF_SOURCE: config.LAYOFF_SOURCES.__contains__,
-        config.FIELD_AI_CONFIRMED: ("true", "false").__contains__,
-        config.FIELD_AI_URL: lambda cell: not cell or HTTPS_URL.fullmatch(cell),
+        config.FIELD_AI_LINK: config.AI_LINKS.__contains__,
+        config.FIELD_AI_QUOTE: bool,
+        config.FIELD_AI_SPEAKER: bool,
+        config.FIELD_AI_DATE: _is_date,
+        config.FIELD_AI_URL: HTTPS_URL.fullmatch,
         config.FIELD_CANDIDATE_ID: CANDIDATE_ID.fullmatch,
     }
+    # The people-first statement is optional, but never half there.
+    statement: dict[str, Callable[[str], object]] = {
+        config.FIELD_QUOTE: bool,
+        config.FIELD_SPEAKER: bool,
+        config.FIELD_STATEMENT_DATE: _is_date,
+        config.FIELD_STATEMENT_URL: HTTPS_URL.fullmatch,
+        config.FIELD_GAP: WHOLE_NUMBER.fullmatch,
+    }
+    if any(row[name] for name in statement):
+        tests |= statement
     for name, test in tests.items():
         _require(test(row[name]), f"{place}: {name} is not valid")
 
@@ -307,6 +329,7 @@ _LOG_TESTS: dict[str, Callable[[Any], bool]] = {
     "withdrawn": _is_list(_is_id),
     "rejections": _is_list(_is_rejection),
     "mode": lambda value: value in ("weeks", "seeds"),
+    "edgar_days_done": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
     "weeks_searched": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
     "weeks_done": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
 }

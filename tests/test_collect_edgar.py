@@ -129,6 +129,7 @@ def test_collect_returns_every_field() -> None:
     assert result.rejections == [] and result.missing_days == []
     assert result.filings == [
         edgar.Filing(
+            form="8-K",
             company="ACME CORP",
             cik=CIK,
             filing_date=DAY,
@@ -136,19 +137,75 @@ def test_collect_returns_every_field() -> None:
             url=f"https://www.sec.gov/Archives/{FOLDER}acme-8k.htm",
             excerpt="Item 2.05 Costs Associated with Exit or Disposal Activities.\n"
             "The company will cut 120 jobs.",
+            pages=(
+                (
+                    f"https://www.sec.gov/Archives/{FOLDER}acme-8k.htm",
+                    "Item 2.05 Costs Associated with Exit or Disposal Activities.\n"
+                    "The company will cut 120 jobs.\nSIGNATURE",
+                ),
+            ),
         )
     ]
+    assert result.days_read == [DAY] and result.failure is None
 
 
 def test_item_2_05_alone_is_collected() -> None:
     assert len(edgar.collect(DAY, DAY, sec(header=header(("2.05",))).client).filings) == 1
 
 
-def test_filing_without_item_2_05_is_ignored_and_not_downloaded() -> None:
-    fake = sec(header=header(("2.02", "9.01")))
+def test_filing_without_a_useful_item_is_ignored_and_not_downloaded() -> None:
+    fake = sec(header=header(("5.02", "9.01")))
     result = edgar.collect(DAY, DAY, fake.client)
     assert result.filings == [] and result.rejections == []
     assert fake.client.request_count == 3
+
+
+def exhibit(body: str, kind: str = "EX-99.1", filename: str = "release.htm") -> str:
+    return (
+        f"<DOCUMENT>\n<TYPE>{kind}\n<SEQUENCE>2\n<FILENAME>{filename}\n"
+        f"<TEXT>\n{body}\n</TEXT>\n</DOCUMENT>\n"
+    )
+
+
+NEW_LAYOFF = "<p>Acme will reduce its workforce by approximately 400 employees.</p>"
+
+
+@pytest.mark.parametrize("item", ["2.02", "7.01", "8.01"])
+def test_other_items_count_only_with_a_new_layoff(item: str) -> None:
+    head = header((item, "9.01"))
+    found = edgar.collect(DAY, DAY, sec(header=head, submission=submission(NEW_LAYOFF)).client)
+    sentence = "Acme will reduce its workforce by approximately 400 employees."
+    assert found.filings[0].excerpt == sentence
+    for text in ("<p>Revenue rose.</p>", "<p>Last year we cut 400 jobs.</p>"):
+        nothing = edgar.collect(DAY, DAY, sec(header=head, submission=submission(text)).client)
+        assert nothing.filings == [] and nothing.days_read == [DAY]
+
+
+def test_a_6_k_is_read_with_its_press_release() -> None:
+    text = submission("<p>Exhibit list.</p>", "acme-6k.htm", "6-K").split("<DOCUMENT>\n<TYPE>EX")[0]
+    text += exhibit(NEW_LAYOFF) + exhibit("<p>120 jobs cut</p>", "EX-101.INS", "data.xml")
+    fake = sec(
+        index=index(index_row(form="6-K")), header=header((), form="6-K"), submission=text
+    )
+    (found,) = edgar.collect(DAY, DAY, fake.client).filings
+    assert found.form == "6-K"
+    assert found.url.endswith("/release.htm")
+    assert [url.rsplit("/", 1)[1] for url, _ in found.pages] == ["acme-6k.htm", "release.htm"]
+
+
+def test_days_already_handled_are_not_read_again() -> None:
+    fake = sec()
+    result = edgar.collect(DAY, DAY, fake.client, skip={DAY})
+    assert (result.filings, result.days_read, result.missing_days) == ([], [], [])
+    assert fake.client.request_count == 1
+
+
+def test_a_failure_keeps_the_days_already_read() -> None:
+    fake = sec(listing=listing("20261217", "20261218"))
+    fake.pages["edgar/daily-index/2026/QTR4/master.20261218.idx"] = 403
+    result = edgar.collect(DAY, date(2026, 12, 18), fake.client)
+    assert result.days_read == [DAY] and len(result.filings) == 1
+    assert isinstance(result.failure, edgar.EdgarError)
 
 
 def test_amendments_and_other_forms_are_skipped() -> None:

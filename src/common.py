@@ -51,6 +51,15 @@ def _is_public_name(host: str) -> bool:
         return bool(HOSTNAME.fullmatch(host)) and not host.endswith(PRIVATE_SUFFIXES)
 
 
+def excerpt(text: str, needle: str, limit: int) -> str:
+    """Return at most limit characters of a text, with the needle near the middle."""
+    if len(text) <= limit:
+        return text
+    middle = max(text.find(needle), 0) + len(needle) // 2
+    start = min(max(middle - limit // 2, 0), len(text) - limit)
+    return text[start : start + limit]
+
+
 def on_domain(host: str, domains: tuple[str, ...]) -> bool:
     """Return whether a host is one of the domains or a subdomain of one."""
     return any(host == domain or host.endswith(f".{domain}") for domain in domains)

@@ -17,19 +17,23 @@ SEEN = f"{public_files.SEEN_HEADER}\n"
 ENTRIES = ",".join(public_files.ENTRIES_COLUMNS) + "\n"
 ROW = [
     "Acme Rockets Inc",
-    "People come first",
-    "Jo Example, CEO",
-    "2026-06-01",
-    "https://www.example.com/statement",
+    "US",
     "2026-12-01",
     "2026-12-10",
     "120",
     "12.3",
-    "26",
     "https://www.example.com/layoff",
     "WARN notice",
-    "false",
-    "",
+    "AI cited",
+    "We will use AI agents for this work",
+    "Sam Example, CFO",
+    "2026-12-02",
+    "https://www.example.com/ai",
+    "People come first",
+    "Jo Example, CEO",
+    "2026-06-01",
+    "https://www.example.com/statement",
+    "26",
     ID,
 ]
 LOG_PATHS = {job: f"logs/runs/2026-12-23T121700Z-{job}.json" for job in public_files.JOBS}
@@ -50,6 +54,8 @@ def log(job: str, /, **changes: Any) -> dict[str, Any]:
     if job == public_files.BACKFILL:
         weeks = ["2026-12-17"]
         values |= {"mode": "weeks", "weeks_searched": weeks, "weeks_done": weeks}
+    if job == PIPELINE:
+        values |= {"edgar_days_done": ["2026-12-22"]}
     if job == EXPORT:
         values |= {"added": [ID], "withdrawn": [], "rejections": []}
     return values | changes
@@ -196,6 +202,14 @@ def test_accepts_entries_that_the_export_writes(tmp_path: Path, repo: Path) -> N
     assert public_files.check_artifact(EXPORT, tmp_path / "out", repo)
 
 
+def test_the_people_first_statement_is_optional_but_never_half_there() -> None:
+    names = ("Statement Quote", "Speaker", "Statement Date", "Statement URL", "Gap (weeks)")
+    public_files.check_entries(ENTRIES + entry_line(**dict.fromkeys(names, "")), "")
+    for name in names:
+        with pytest.raises(InvalidFileError):
+            public_files.check_entries(ENTRIES + entry_line(**{name: ""}), "")
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -213,7 +227,10 @@ def test_accepts_entries_that_the_export_writes(tmp_path: Path, repo: Path) -> N
         ENTRIES + entry_line(**{"Layoff Announced": ""}),
         ENTRIES + entry_line(**{"Employees Cut": "1,200"}),
         ENTRIES + entry_line(**{"Layoff Source": "Rumor"}),
-        ENTRIES + entry_line(**{"Confirmed AI-Related": "yes"}),
+        ENTRIES + entry_line(**{"Scope": ""}),
+        ENTRIES + entry_line(**{"AI Link": "AI caused"}),
+        ENTRIES + entry_line(**{"AI Quote": ""}),
+        ENTRIES + entry_line(**{"AI Statement Date": ""}),
         ENTRIES + entry_line(**{"Candidate ID": "1"}),
         ENTRIES + entry_line(**{"Speaker": "Jo\u202eExample"}),
     ],
@@ -243,6 +260,7 @@ def test_accepts_each_kind_of_log(job: str) -> None:
         {"searches": "3"},
         {"dollars": 0.12},
         {"counts": {"Acme": 1}},
+        {"edgar_days_done": ["Acme"]},
         {"reasons": {"<b>": 1}},
         {"reasons": {"fine": "Acme"}},
     ],

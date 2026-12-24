@@ -19,24 +19,36 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 from src import airtable, config
-from src.airtable import Candidate, Entry
+from src.airtable import Candidate, Entry, SourcedQuote
 
 TODAY = date(2026, 12, 22)
 NOW = datetime(2026, 12, 22, 12, tzinfo=UTC)
 TOKEN = "patFAKEFAKEFAKE00.notarealtoken"
 BASE = "appFAKEFAKEFAKE00"
 CREDENTIALS = airtable.Credentials(TOKEN, BASE)
+AI = SourcedQuote(
+    "We will use AI agents for this work",
+    "Sam Example, CFO",
+    date(2026, 12, 2),
+    "https://www.example.com/ai",
+)
+STATEMENT = SourcedQuote(
+    "People are at the heart of everything we do",
+    "Jo Example, CEO",
+    date(2026, 6, 1),
+    "https://www.example.com/statement",
+)
 ENTRY = Entry(
     company="Acme Rockets Inc",
-    quote="People are at the heart of everything we do",
-    speaker="Jo Example, CEO",
-    statement_date=date(2026, 6, 1),
-    statement_url="https://www.example.com/statement",
+    scope="US",
     layoff_announced=date(2026, 12, 1),
     layoff_date=date(2026, 12, 10),
     layoff_url="https://www.example.com/layoff",
     layoff_source="WARN notice",
+    ai_link="AI cited",
+    ai=AI,
     employees_cut=120,
+    statement=STATEMENT,
 )
 
 
@@ -197,13 +209,15 @@ def setup_fields() -> dict[str, dict[str, Any]]:
 def test_field_names_and_options_match_the_setup_script() -> None:
     fields = setup_fields()
     ours = {value for name, value in vars(config).items() if name.startswith("FIELD_")}
-    ours -= {"US Employees Cut", "Result"}  # Only in the Seeds table.
+    ours -= {"Result"}  # Only in the Seeds table.
     assert ours == set(fields) | {"Gap (weeks)"}
 
     def options(name: str) -> tuple[str, ...]:
         return tuple(choice["name"] for choice in fields[name]["options"]["choices"])
 
     assert options("Layoff Source") == config.LAYOFF_SOURCES
+    assert options("Scope") == config.SCOPES
+    assert options("AI Link") == config.AI_LINKS
     assert options("Status") == (airtable.PENDING, airtable.APPROVED, airtable.REJECTED)
 
 
@@ -211,8 +225,6 @@ def test_values_have_the_types_the_fields_expect() -> None:
     entry = replace(
         ENTRY,
         workforce_fraction=0.12345,
-        confirmed_ai_related=True,
-        ai_statement_url="https://www.example.com/ai",
     )
     sent = airtable.to_fields(Candidate(entry, 0.876, "Check\x00 this\n line "), TODAY)
     kinds = {
@@ -223,7 +235,6 @@ def test_values_have_the_types_the_fields_expect() -> None:
         "singleSelect": str,
         "number": (int, float),
         "percent": float,
-        "checkbox": bool,
     }
     fields = setup_fields()
     assert set(sent) == set(fields)
@@ -256,6 +267,12 @@ def test_create_sends_the_exact_request() -> None:
             {
                 "fields": {
                     "Company": "Acme Rockets Inc",
+                    "Scope": "US",
+                    "AI Link": "AI cited",
+                    "AI Quote": "We will use AI agents for this work",
+                    "AI Speaker": "Sam Example, CFO",
+                    "AI Statement Date": "2026-12-02",
+                    "AI Statement URL": "https://www.example.com/ai",
                     "Statement Quote": "People are at the heart of everything we do",
                     "Speaker": "Jo Example, CEO",
                     "Statement Date": "2026-06-01",
@@ -308,24 +325,29 @@ def test_existing_ids_are_compared_exactly() -> None:
 @pytest.mark.parametrize(
     ("changes", "reason"),
     [
-        ({"quote": " ".join(["word"] * 15)}, "over 14 words"),
-        ({"quote": "People ... first"}, "ellipsis"),
+        ({"statement": replace(STATEMENT, quote=" ".join(["word"] * 15))}, "over 14 words"),
+        ({"statement": replace(STATEMENT, quote="People ... first")}, "ellipsis"),
+        ({"ai": replace(AI, quote=" ".join(["word"] * 15))}, "over 14 words"),
         ({"company": "Acme\nRockets"}, "company"),
-        ({"speaker": ""}, "speaker"),
-        ({"statement_date": date(2026, 12, 1)}, "not before the layoff"),
-        ({"statement_date": date(2025, 11, 30)}, "over 12 months"),
-        ({"statement_date": date(2026, 12, 23), "layoff_announced": date(2027, 1, 5)}, "future"),
+        ({"statement": replace(STATEMENT, speaker="")}, "statement speaker"),
+        ({"ai": replace(AI, speaker="")}, "AI statement speaker"),
+        ({"statement": replace(STATEMENT, day=date(2026, 12, 1))}, "not before the layoff"),
+        ({"statement": replace(STATEMENT, day=date(2025, 11, 30))}, "over 12 months"),
+        ({"ai": replace(AI, day=date(2026, 12, 23))}, "in the future"),
+        ({"ai": replace(AI, day=date(2026, 8, 30))}, "not within 3 months"),
         ({"layoff_announced": date(2026, 12, 23)}, "Layoff Announced is in the future"),
-        ({"statement_url": "http://www.example.com/"}, "not https"),
+        ({"statement": replace(STATEMENT, url="http://www.example.com/")}, "not https"),
         ({"layoff_url": "https://x.com/post"}, "social media"),
+        ({"layoff_url": "https://techcrunch.com/list"}, "never uses"),
+        ({"scope": "Europe"}, "scope is not"),
+        ({"ai_link": "neither"}, "AI link is not"),
         ({"layoff_source": "Rumor"}, "layoff source"),
         ({"employees_cut": None}, "neither"),
         ({"employees_cut": 0}, "whole number"),
         ({"employees_cut": True}, "whole number"),
         ({"workforce_fraction": 12.3}, "% of workforce"),
         ({"workforce_fraction": float("nan")}, "% of workforce"),
-        ({"confirmed_ai_related": True}, "without an AI statement URL"),
-        ({"ai_statement_url": "javascript:alert(1)"}, "AI statement"),
+        ({"ai": replace(AI, url="javascript:alert(1)")}, "AI statement"),
     ],
 )
 def test_invalid_candidates_are_rejected_and_the_rest_go_ahead(
@@ -568,14 +590,19 @@ def test_read_reviewed_follows_pages() -> None:
         ({"Statement Quote": " ".join(["word"] * 15)}, "over 14 words"),
         ({"Statement Date": "2026-13-01"}, "does not exist"),
         ({"Statement Date": "20260601"}, "not YYYY-MM-DD"),
-        ({"Layoff Announced": "2026-05-01"}, "not before the layoff"),
+        ({"Statement Date": "2026-12-01"}, "not before the layoff"),
         ({"Layoff Announced": None}, "Layoff Announced is missing"),
         ({"Layoff Announced": "12/1/2026"}, "Layoff Announced is not YYYY-MM-DD"),
         ({"Layoff URL": None}, "Layoff URL"),
         ({"Statement URL": "http://example.com"}, "not https"),
         ({"Employees Cut": "120"}, "whole number"),
-        ({"Confirmed AI-Related": True}, "without an AI statement URL"),
-        ({"Confirmed AI-Related": "yes"}, "true or false"),
+        ({"AI Quote": None}, "AI Quote is missing"),
+        ({"AI Link": "AI caused"}, "AI link is not"),
+        ({"AI Statement URL": None}, "AI Statement URL is missing"),
+        ({"Scope": None}, "Scope is missing"),
+        # A people-first statement must be whole.
+        ({"Speaker": None}, "Speaker is missing"),
+        ({"Statement Quote": None}, "Statement Quote is missing"),
         ({"Company": "(,)"}, "company has no name"),
         ({"Candidate ID": "edited"}, "Candidate ID"),
         ({"Gap (weeks)": 24}, "Gap (weeks)"),
@@ -596,8 +623,20 @@ def test_edited_records_that_break_the_rules_are_reported(
 
 
 def test_gap_accepts_either_rounding() -> None:
-    entry = replace(ENTRY, statement_date=date(2026, 11, 18))  # 13 days
+    entry = replace(ENTRY, statement=replace(STATEMENT, day=date(2026, 11, 18)))  # 13 days
     assert airtable._check_gap(entry, 1) == airtable._check_gap(entry, 2) == 1
+
+
+def test_an_entry_needs_no_people_first_statement() -> None:
+    fields = airtable.to_fields(Candidate(replace(ENTRY, statement=None)), TODAY)
+    assert not {"Statement Quote", "Speaker", "Statement Date", "Statement URL"} & set(fields)
+    record = airtable.from_fields(fields | {"Status": "Approved"}, TODAY)
+    assert (record.entry.statement, record.gap_weeks) == (None, None)
+    # The old formula gives an error here, so it must be changed first.
+    with pytest.raises(airtable.InvalidRecordError, match="is not blank"):
+        airtable.from_fields(
+            fields | {"Status": "Approved", "Gap (weeks)": {"error": "#ERROR!"}}, TODAY
+        )
 
 
 def test_a_notice_filed_after_the_layoff_is_accepted() -> None:
@@ -608,7 +647,8 @@ def test_a_notice_filed_after_the_layoff_is_accepted() -> None:
 
 def test_the_setup_script_measures_the_gap_from_the_announcement() -> None:
     source = Path(airtable.REPO / "scripts/setup_airtable.py").read_text()
-    assert "DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')" in source
+    formula = "DATETIME_DIFF({Layoff Announced}, {Statement Date}, 'weeks')"
+    assert f"IF({{Statement Date}}, {formula}, BLANK())" in source
 
 
 def test_only_approved_records_are_exported_even_if_the_filter_fails() -> None:

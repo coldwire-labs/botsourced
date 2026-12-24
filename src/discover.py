@@ -9,66 +9,83 @@ A layoff that fails a check is dropped, never fixed.
 """
 
 import json
-import re
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
 import anthropic
 
-from src import config, match, verify
-from src.common import name_words, on_domain, parse_url
-from src.headcount import find_number
+from src import config, match, sites, verify
+from src.common import name_words, parse_url
+from src.headcount import choose_scope, find_number
 from src.match import MAX_NAME_LENGTH, InvalidAnswerError, Matcher
 
-COMPANY_STATEMENT = "Company statement"
-NEWS = "News"
-NEWS_CHECK = (
-    "CHECK: confirm the article credits the number to the company, a named executive or a filing."
-)
 MAX_EMPLOYEES = 1_000_000
-# Second-level labels such as co in example.co.uk, which are not a site's own name.
-SHARED_LABELS = frozenset(("co", "com", "net", "org"))
+MAX_COUNTRY_LENGTH = 100
 
-SYSTEM_PROMPT = f"""\
-You find newly announced layoffs for a tracker that shows what companies said about people \
-next to what they did. Every entry names a real company, so accuracy matters more than \
-finding many.
+# Each day's two scheduled runs look in different places, so four searches go further.
+AI_AND_TECH = "ai_and_tech"
+EVERYTHING_ELSE = "everything_else"
+SEARCH_PLANS = {
+    AI_AND_TECH: """\
+1. Layoffs, anywhere in the world, that a company or its executives linked to AI, automation or \
+agents, in any industry.
+2. Layoffs at technology, software, internet, media and games companies in any country.
+3. Restructuring plans that move people or money to AI, or that give a percentage of the workforce.
+4. The company's own announcement, staff memo or filing for the layoffs you found in the news.""",
+    EVERYTHING_ELSE: """\
+1. Large layoffs outside technology, such as banking, insurance, retail, consumer goods, \
+telecoms, consulting, health care and manufacturing, above all where AI or automation is mentioned.
+2. Large layoffs by companies based outside the United States, in Europe, Asia, Canada, \
+Australia or Latin America.
+3. Layoffs at any company that are linked to AI, automation or agents.
+4. The company's own announcement, press release or filing for the layoffs you found in \
+the news.""",
+}
+
+PROMPT = f"""\
+You find newly announced layoffs, anywhere in the world, for a tracker that shows what each \
+company itself said about AI around its layoffs. Every entry names a real company, so accuracy \
+matters more than finding many.
 
 Search the web for layoffs announced inside the given date window that affect \
 {config.DISCOVERY_MIN_EMPLOYEES} or more employees, or \
-{config.MIN_WORKFORCE_FRACTION:.0%} or more of the company's workforce.
+{config.MIN_WORKFORCE_FRACTION:.0%} or more of the company's workforce. Layoffs linked to AI \
+matter most, but include every large one you find: a later step looks for the link to AI.
 
 You have {config.DISCOVERY_MAX_SEARCHES} searches. Use them for:
-1. Layoffs at technology companies, and layoffs at any company that are linked to AI.
-2. Large layoffs in every other industry, such as retail, finance, media, health care and \
-manufacturing.
-3. Announcements that give a percentage of the workforce, such as a restructuring plan.
-4. Press releases and investor relations pages that announce job cuts, or the company's own \
-page for a layoff you found in the news.
+SEARCH_PLAN
 
 Rules:
-- Include only layoffs by one named company that cuts jobs in the United States. Leave out \
-government agencies, and totals for an industry or a state.
+- Include only layoffs by one named company. Leave out government agencies, and totals for an \
+industry, a country or a state.
 - The announcement itself must be inside the date window. Leave out older layoffs that a new \
-article only mentions, and leave out rumors, forecasts and plans that nobody has confirmed.
+article only mentions, and leave out rumors, forecasts and plans that the company has not \
+confirmed.
 - company is the name as the page writes it, without a description.
 - announced_on is the full day the layoff was announced, as YYYY-MM-DD. If the exact day is \
 not known, leave the layoff out.
 - employees is the number of people losing their jobs, and workforce_percent is the share of \
-the company's workforce, such as 12.5. Copy them from the page. Use null for one that the \
-page does not give, and never work one out. At least one is needed.
+the company's workforce, such as 12.5. Copy them from the page as the company states them. Use \
+null for one that the page does not give, and never work one out. At least one is needed.
+- scope says where the number applies: "{config.SCOPE_US}" for jobs in the United States only, \
+"{config.SCOPE_OUTSIDE_US}" for jobs in one or more other countries only, and \
+"{config.SCOPE_WORLDWIDE}" for the whole company. If the page gives several numbers, use the \
+one for the whole company.
+- country is the country or countries, only when scope is "{config.SCOPE_OUTSIDE_US}". \
+Otherwise use null.
 - company_url is a page where the company itself announces the layoff: its own website, its \
 investor relations page, a press release or a filing. Use null if you found none.
-- news_url is an article by a major news organization. Use null if you found none. At least \
-one URL is needed.
-- Every URL is copied exactly from a search result about this layoff. Never use social media, \
-layoff trackers, forums or blogs.
-- List each layoff once, the largest first, and at most {config.DISCOVERY_MAX_LAYOFFS}.
+- news_url is an article about the layoff by one of these news organizations: \
+{", ".join(config.MAJOR_OUTLETS)}. Use null if you found none. At least one URL is needed.
+- Every URL is copied exactly from a search result about this layoff. Never use any other news \
+site, social media, layoff trackers, forums or blogs, not even if they are the only source.
+- List each layoff once, those linked to AI first and then the largest, and at most \
+{config.DISCOVERY_MAX_LAYOFFS}.
 - If no layoff meets every rule, return an empty list. This is a normal and useful answer. \
 Never guess.
 
@@ -81,6 +98,8 @@ PROPERTIES: dict[str, Any] = {
     "announced_on": {"type": "string"},
     "employees": {"type": ["integer", "null"]},
     "workforce_percent": {"type": ["number", "null"]},
+    "scope": {"type": "string", "enum": list(config.SCOPES)},
+    "country": TEXT_OR_NULL,
     "company_url": TEXT_OR_NULL,
     "news_url": TEXT_OR_NULL,
 }
@@ -110,6 +129,9 @@ class Proposal:
     announced_on: date
     employees: int | None
     workforce_fraction: float | None
+    scope: str
+    # Only for a layoff outside the US. Can be empty.
+    country: str
     # The page to prefer comes first.
     urls: tuple[str, ...]
 
@@ -128,6 +150,9 @@ class Discovery:
     workforce_fraction: float | None
     # Lines for the reviewer.
     notes: tuple[str, ...]
+    scope: str = config.SCOPE_WORLDWIDE
+    # The page's text, for the AI evidence search.
+    text: str = field(default="", repr=False)
 
 
 @dataclass
@@ -156,7 +181,11 @@ class PageProblem(Exception):
 # --- Asking ---
 
 
-def build_request(start: date, end: date) -> dict[str, Any]:
+def system_prompt(focus: str) -> str:
+    return PROMPT.replace("SEARCH_PLAN", SEARCH_PLANS[focus])
+
+
+def build_request(start: date, end: date, focus: str = AI_AND_TECH) -> dict[str, Any]:
     """Return the arguments for one Messages API request, for layoffs announced in a window."""
     question = {
         "earliest_announcement_date": f"{start}",
@@ -165,7 +194,7 @@ def build_request(start: date, end: date) -> dict[str, Any]:
     return {
         "model": config.CLAUDE_MODEL,
         "max_tokens": config.CLAUDE_MAX_TOKENS,
-        "system": SYSTEM_PROMPT,
+        "system": system_prompt(focus),
         "messages": [{"role": "user", "content": json.dumps(question)}],
         "tools": [match.search_tool(config.DISCOVERY_MAX_SEARCHES)],
         "output_config": {
@@ -212,7 +241,7 @@ def parse_proposal(raw: Any, found: set[str], start: date, end: date) -> Proposa
     """Validate one layoff. Raises InvalidAnswerError with a reason that is safe to log."""
     if not isinstance(raw, dict) or raw.keys() != PROPERTIES.keys():
         raise InvalidAnswerError("layoff does not have the expected fields")
-    for name in ("company", "announced_on", "company_url", "news_url"):
+    for name in ("company", "announced_on", "country", "company_url", "news_url"):
         if not isinstance(raw[name], str | None):
             raise InvalidAnswerError(f"{name} is not text")
     company = match.check_text(raw["company"], "company", MAX_NAME_LENGTH)
@@ -231,10 +260,18 @@ def parse_proposal(raw: Any, found: set[str], start: date, end: date) -> Proposa
     urls = [match.check_url(raw[key], found) for key in ("company_url", "news_url") if raw[key]]
     if not urls:
         raise InvalidAnswerError("layoff has no URL")
-    # Sorting keeps Claude's order unless only the second page is clearly the company's.
-    urls.sort(key=lambda url: source_of(url, company) != COMPANY_STATEMENT)
+    known = {url: source for url in urls if (source := sites.source_of(url, company))}
+    if not known:
+        raise InvalidAnswerError(sites.NOT_ALLOWED)
+    # Sorting keeps Claude's order unless only the second page is the company's.
+    ordered = sorted(known, key=lambda url: known[url][0] != sites.COMPANY_STATEMENT)
     day = _parse_day(raw["announced_on"], start, end)
-    return Proposal(company, day, employees, fraction, tuple(dict.fromkeys(urls)))
+    if raw["scope"] not in config.SCOPES:
+        raise InvalidAnswerError("scope is not one of the options")
+    country = ""
+    if raw["scope"] == config.SCOPE_OUTSIDE_US and raw["country"]:
+        country = match.check_text(raw["country"], "country", MAX_COUNTRY_LENGTH)
+    return Proposal(company, day, employees, fraction, raw["scope"], country, tuple(ordered))
 
 
 def _parse_day(value: str | None, start: date, end: date) -> date:
@@ -253,24 +290,6 @@ def is_large(employees: int | None, fraction: float | None) -> bool:
     return (employees or 0) >= config.DISCOVERY_MIN_EMPLOYEES or (
         fraction or 0
     ) >= config.MIN_WORKFORCE_FRACTION
-
-
-def source_of(url: str, company: str) -> str:
-    """Return the Layoff Source for a page, from its address and never from Claude's word.
-
-    Only a press-release wire, sec.gov or a site named exactly after the company counts as the
-    company's own. A site with a shorter name, such as an abbreviation, counts as news. That
-    adds a check for the reviewer, which is the safe mistake to make.
-    """
-    host = parse_url(url)[1]
-    if on_domain(host, config.COMPANY_STATEMENT_DOMAINS):
-        return COMPANY_STATEMENT
-    labels = host.split(".")[:-1]
-    if len(labels) > 1 and labels[-1] in SHARED_LABELS:
-        labels.pop()
-    site = labels[-1].replace("-", "")
-    name = re.sub(r"[^a-z0-9]", "", "".join(name_words(company)).replace("&", "and"))
-    return COMPANY_STATEMENT if name and site in (name, f"about{name}") else NEWS
 
 
 # --- Checking the page ---
@@ -298,13 +317,15 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
     if not is_large(employees, fraction):
         raise PageProblem("the number on the page is under the size limit")
     mentions = [found for found in (count_found, percent_found) if found]
-    source = source_of(url, proposal.company)
-    notes = [NEWS_CHECK] if source == NEWS else []
-    if on_domain(parse_url(url)[1], config.COMPANY_STATEMENT_DOMAINS):
-        notes.append("CHECK: confirm the company itself issued this release or filing.")
+    allowed = sites.source_of(url, proposal.company)
+    if allowed is None:
+        raise PageProblem(sites.NOT_ALLOWED)
+    source, site_check = allowed
+    scope = choose_scope(text, [found for found, _ in mentions], employees, proposal.scope)
+    notes = [site_check] if site_check else []
     notes += [
         "CHECK: Layoff Date is the date of the announcement, not the day jobs end.",
-        "CHECK: the number may be worldwide. This project covers layoffs in the US.",
+        *scope_notes(scope, proposal.country),
     ]
     if not verify.has_date(proposal.announced_on, text, page.html):
         notes.append("CHECK: the announcement date is Claude's. It was not found on the page.")
@@ -315,8 +336,25 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
     notes.append("Found by the discovery search. The page has the company name and this text:")
     notes += [f'"{sentence}"' for sentence in dict.fromkeys(text for text, _ in mentions)]
     return Discovery(
-        proposal.company, proposal.announced_on, url, source, employees, fraction, tuple(notes)
+        proposal.company,
+        proposal.announced_on,
+        url,
+        source,
+        employees,
+        fraction,
+        tuple(notes),
+        scope,
+        text,
     )
+
+
+def scope_notes(scope: str, country: str = "") -> list[str]:
+    """Return what a person must confirm about Scope. Only the notes name a country."""
+    if scope != config.SCOPE_OUTSIDE_US:
+        return [f"CHECK: confirm Scope. The number is taken to be for: {scope}."]
+    if country:
+        return [f"CHECK: confirm Scope. Country, from Claude: {country}."]
+    return ["CHECK: confirm Scope, and add the country here. Claude did not name it."]
 
 
 # --- Running ---
@@ -328,6 +366,7 @@ def discover(
     pages: verify.PageClient | None = None,
     clock: Callable[[], float] = time.monotonic,
     start: date | None = None,
+    focus: str = AI_AND_TECH,
 ) -> DiscoveryResult:
     """Search once, then check every page. Adds the cost to the matcher's total for the run.
 
@@ -337,10 +376,10 @@ def discover(
     start = start or earliest_day(today)
     result = DiscoveryResult()
     try:
-        response = matcher.send(build_request(start, today))
+        response = matcher.send(build_request(start, today, focus))
     except (anthropic.APIConnectionError, anthropic.InternalServerError) as error:
-        # The request may have run and been billed, so count what is set aside for one.
-        result.dollars = config.MATCH_RESERVE_DOLLARS
+        # The request may have run and been billed, so count a fixed amount.
+        result.dollars = config.MATCH_REQUEST_DOLLARS
         matcher.spent += result.dollars
         result.failure = match.describe_error(error)
         return result
@@ -411,17 +450,7 @@ def _check_proposal(
         ]
         others += [f"Also reported here, not checked: {u}" for u in proposal.urls[number + 1 :]]
         notes = (*found.notes, *others)
-        result.found.append(
-            Discovery(
-                found.company,
-                found.announced_on,
-                found.url,
-                found.source,
-                found.employees,
-                found.workforce_fraction,
-                notes,
-            )
-        )
+        result.found.append(replace(found, notes=notes))
         return
     result.counts["discovery_refused" if was_read else "discovery_unreachable"] += 1
     for problem in problems:

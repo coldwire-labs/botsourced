@@ -1,8 +1,11 @@
-"""Collect layoff events from SEC EDGAR 8-K Item 2.05 filings in the daily index.
+"""Collect layoff events from SEC EDGAR 8-K and 6-K filings in the daily index.
 
-Item 2.05 is "Costs Associated with Exit or Disposal Activities". It covers most
-large layoffs, but also closures without layoffs, so a result here is a lead and
-not proof of a layoff.
+8-K Item 2.05 is "Costs Associated with Exit or Disposal Activities". It covers most large
+layoffs, but also closures without layoffs. Items 2.02, 7.01 and 8.01, and every 6-K, can be
+about anything, so those are kept only if one sentence gives the size of a new layoff. A result
+is a lead and not proof of a layoff.
+
+A press release is often an exhibit, so each filing's EX-99 documents are read too.
 
 Everything downloaded is treated as untrusted and validated before it is returned.
 """
@@ -15,15 +18,16 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
 from src import config
+from src.headcount import find_layoff_sentences, read_headcount
 
-FORM_TYPE = "8-K"
+FORM_TYPES = ("8-K", "6-K")
 ITEM_NUMBER = "2.05"
 INDEX_COLUMNS = "CIK|Company Name|Form Type|Date Filed|File Name"
 
@@ -31,12 +35,15 @@ MAX_NAME_LENGTH = 200
 MAX_EXCERPT_LENGTH = 5_000
 MAX_INDEX_BYTES = 20_000_000
 MAX_HEADER_BYTES = 1_000_000
-MAX_DOCUMENT_BYTES = 20_000_000
+# Pictures come after the documents, so reading stops there.
+PICTURES = b"<TYPE>GRAPHIC"
 READ_CHUNK_BYTES = 65_536
 
 MASTER_NAME = re.compile(r"master\.([0-9]{8})\.idx")
 FILING_PATH = re.compile(r"edgar/data/([0-9]{1,10})/([0-9]{10}-[0-9]{2}-[0-9]{6})\.txt")
 SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+")
+
+DOCUMENT = re.compile(r"<DOCUMENT>(.*?)<TEXT>(.*?)</TEXT>\s*</DOCUMENT>", re.DOTALL)
 
 # A heading starts a line. "Item 2.05 of this report..." is a cross-reference.
 NOT_A_REFERENCE = r"(?!\s+(?:of|above|below|is|are|shall|in|to|hereof|herein)\b)"
@@ -63,14 +70,19 @@ class NotFoundError(EdgarError):
     """EDGAR returned 404 for a URL."""
 
 
+class TooBigError(EdgarError):
+    """A file is over its size limit."""
+
+
 class InvalidFilingError(ValueError):
     """One filing or index row failed validation and must be skipped."""
 
 
 @dataclass(frozen=True)
 class IndexRow:
-    """An 8-K row from a daily master index, already validated."""
+    """An 8-K or 6-K row from a daily master index, already validated."""
 
+    form: str
     company: str
     cik: str
     filing_date: date
@@ -79,14 +91,19 @@ class IndexRow:
 
 @dataclass(frozen=True)
 class Filing:
-    """An 8-K filing that includes Item 2.05."""
+    """An 8-K or 6-K that may announce a layoff."""
 
+    form: str
     company: str
     cik: str
     filing_date: date
     accession: str
+    # The document that the excerpt comes from.
     url: str
+    # Item 2.05, or the sentences that give the size of the layoff.
     excerpt: str
+    # The URL and text of the filing itself and of each press release in it.
+    pages: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -105,6 +122,10 @@ class CollectResult:
     rejections: list[Rejection] = field(default_factory=list)
     # Weekdays with no index: a federal holiday, or an index not published yet.
     missing_days: list[date] = field(default_factory=list)
+    # Days whose filings were all read.
+    days_read: list[date] = field(default_factory=list)
+    # Why reading stopped early, if it did. The days before that are complete.
+    failure: EdgarError | None = None
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -174,7 +195,7 @@ def _read_body(response: Any, url: str, max_bytes: int, stop_after: bytes | None
         if stop_after and (found := body.find(stop_after, search_from)) >= 0:
             return bytes(body[: found + len(stop_after)])
         if len(body) > max_bytes:
-            raise EdgarError(f"Response over {max_bytes} bytes: {url}")
+            raise TooBigError(f"Response over {max_bytes} bytes: {url}")
     expected = response.headers.get("Content-Length")
     if expected and expected.isdigit() and len(body) < int(expected):
         raise http.client.IncompleteRead(bytes(body), int(expected) - len(body))
@@ -206,10 +227,16 @@ def failure_kind(error: BaseException) -> str:
         error = cause
 
 
-def collect(start: date, end: date, client: EdgarClient | None = None) -> CollectResult:
-    """Return the 8-K Item 2.05 filings filed from start to end, inclusive.
+def collect(
+    start: date,
+    end: date,
+    client: EdgarClient | None = None,
+    skip: Collection[date] = (),
+) -> CollectResult:
+    """Return the filings that may announce a layoff, filed from start to end, inclusive.
 
-    Raises EdgarError if EDGAR cannot be read. A single bad filing is skipped and
+    Days in skip are not read. Raises EdgarError if EDGAR cannot be read at all. If it fails
+    after the first day, the days that were read are kept. A single bad filing is skipped and
     listed in the result's rejections.
     """
     if start > end:
@@ -219,26 +246,44 @@ def collect(start: date, end: date, client: EdgarClient | None = None) -> Collec
     published = _published_days(client, start, end)
     seen: set[str] = set()
     for day in _days(start, end):
+        if day in skip:
+            continue
         if day not in published:
             if day.weekday() < 5:
                 result.missing_days.append(day)
             continue
-        index = client.get(f"{_quarter_path(day)}master.{day:%Y%m%d}.idx", MAX_INDEX_BYTES)
-        rows, rejections = parse_index(index, start, end)
-        result.rejections.extend(rejections)
-        for row in rows:
-            # A filing with several co-registrants is listed once for each of them.
-            if row.accession in seen:
-                continue
-            seen.add(row.accession)
-            try:
-                filing = _fetch_filing(client, row)
-            except (InvalidFilingError, NotFoundError) as error:
-                result.rejections.append(Rejection(row.accession, clean_line(str(error))[:300]))
-                continue
-            if filing:
-                result.filings.append(filing)
+        try:
+            filings, rejections = _read_day(client, day, (start, end), seen)
+        except EdgarError as error:
+            if not result.days_read:
+                raise
+            result.failure = error
+            break
+        result.filings += filings
+        result.rejections += rejections
+        result.days_read.append(day)
     return result
+
+
+def _read_day(
+    client: EdgarClient, day: date, window: tuple[date, date], seen: set[str]
+) -> tuple[list[Filing], list[Rejection]]:
+    index = client.get(f"{_quarter_path(day)}master.{day:%Y%m%d}.idx", MAX_INDEX_BYTES)
+    rows, rejections = parse_index(index, *window)
+    filings: list[Filing] = []
+    for row in rows:
+        # A filing with several co-registrants is listed once for each of them.
+        if row.accession in seen:
+            continue
+        seen.add(row.accession)
+        try:
+            filing = _fetch_filing(client, row)
+        except (InvalidFilingError, NotFoundError, TooBigError) as error:
+            rejections.append(Rejection(row.accession, clean_line(str(error))[:300]))
+            continue
+        if filing:
+            filings.append(filing)
+    return filings, rejections
 
 
 def _days(start: date, end: date) -> Iterator[date]:
@@ -280,7 +325,7 @@ def parse_listing(text: str) -> set[date]:
 
 
 def parse_index(text: str, start: date, end: date) -> tuple[list[IndexRow], list[Rejection]]:
-    """Return the valid 8-K rows of a master index, and the rows that failed."""
+    """Return the valid 8-K and 6-K rows of a master index, and the rows that failed."""
     lines = text.splitlines()
     if INDEX_COLUMNS not in lines:
         raise EdgarError("Master index does not have the expected columns")
@@ -290,7 +335,7 @@ def parse_index(text: str, start: date, end: date) -> tuple[list[IndexRow], list
         if not line.strip("- "):
             continue
         fields = line.split("|")
-        if len(fields) == 5 and fields[2].strip() != FORM_TYPE:
+        if len(fields) == 5 and fields[2].strip() not in FORM_TYPES:
             continue
         try:
             rows.append(_parse_row(fields, start, end))
@@ -302,7 +347,7 @@ def parse_index(text: str, start: date, end: date) -> tuple[list[IndexRow], list
 def _parse_row(fields: list[str], start: date, end: date) -> IndexRow:
     if len(fields) != 5:
         raise InvalidFilingError("index row does not have 5 fields")
-    cik, name, _, filed, path = (value.strip() for value in fields)
+    cik, name, form, filed, path = (value.strip() for value in fields)
     match = FILING_PATH.fullmatch(path)
     if not match:
         raise InvalidFilingError("unexpected file path")
@@ -311,7 +356,7 @@ def _parse_row(fields: list[str], start: date, end: date) -> IndexRow:
     filing_date = parse_date(filed)
     if not start <= filing_date <= end:
         raise InvalidFilingError("filing date is outside the requested range")
-    return IndexRow(parse_name(name), parse_cik(cik), filing_date, match[2])
+    return IndexRow(form, parse_name(name), parse_cik(cik), filing_date, match[2])
 
 
 def parse_date(value: str) -> date:
@@ -348,32 +393,58 @@ def clean_line(value: str) -> str:
 
 
 def _fetch_filing(client: EdgarClient, row: IndexRow) -> Filing | None:
-    """Return the filing, or None if it does not include Item 2.05."""
+    """Return the filing, or None if nothing in it announces a layoff."""
     folder = f"edgar/data/{row.cik}/{row.accession.replace('-', '')}/"
     header = client.get(f"{folder}{row.accession}.hdr.sgml", MAX_HEADER_BYTES)
-    if ITEM_NUMBER not in check_header(header, row):
+    items = check_header(header, row)
+    if row.form == "8-K" and not set(items) & set(config.SEC_ITEMS):
         return None
     submission = client.get(
-        f"edgar/data/{row.cik}/{row.accession}.txt", MAX_DOCUMENT_BYTES, stop_after=b"</DOCUMENT>"
+        f"edgar/data/{row.cik}/{row.accession}.txt", config.SEC_MAX_FILING_BYTES, PICTURES
     )
-    filename, body = main_document(submission)
-    is_plain_text = filename.lower().endswith(".txt")
-    text = plain_text(body) if is_plain_text else html_to_text(body)
+    pages = tuple(
+        (config.SEC_ARCHIVES_URL + folder + name, _document_text(name, body))
+        for name, body in documents(submission, row.form)
+    )
+    found = _find_layoff(pages, ITEM_NUMBER in items, row.filing_date)
+    if not found:
+        return None
+    url, excerpt = found
     return Filing(
+        form=row.form,
         company=row.company,
         cik=row.cik,
         filing_date=row.filing_date,
         accession=row.accession,
-        url=config.SEC_ARCHIVES_URL + folder + filename,
-        excerpt=extract_item(text),
+        url=url,
+        excerpt=excerpt,
+        pages=pages,
     )
+
+
+def _find_layoff(
+    pages: tuple[tuple[str, str], ...], has_item: bool, filed: date
+) -> tuple[str, str] | None:
+    """Return the URL and the text that gives the size of the layoff."""
+    item = extract_item(pages[0][1]) if has_item else ""
+    if item and read_headcount(item):
+        return pages[0][0], item
+    for url, text in pages:
+        if sentences := find_layoff_sentences(text, filed):
+            return url, "\n".join(sentences)[:MAX_EXCERPT_LENGTH]
+    # Item 2.05 without a clear size is still a lead. The pipeline counts it.
+    return (pages[0][0], item) if item else None
+
+
+def _document_text(filename: str, body: str) -> str:
+    return plain_text(body) if filename.lower().endswith(".txt") else html_to_text(body)
 
 
 def check_header(header: str, row: IndexRow) -> list[str]:
     """Check that a filing's SGML header matches its index row. Return its items."""
     if _tag_values(header, "ACCESSION-NUMBER")[:1] != [row.accession]:
         raise InvalidFilingError("accession number does not match the header")
-    if _tag_values(header, "TYPE")[:1] != [FORM_TYPE]:
+    if _tag_values(header, "TYPE")[:1] != [row.form]:
         raise InvalidFilingError("form type does not match the header")
     if row.cik not in [parse_cik(value) for value in _tag_values(header, "CIK")]:
         raise InvalidFilingError("CIK does not match the header")
@@ -386,17 +457,24 @@ def _tag_values(text: str, tag: str) -> list[str]:
     return [value.strip() for value in re.findall(rf"^<{tag}>(.*)$", text, re.MULTILINE)]
 
 
-def main_document(submission: str) -> tuple[str, str]:
-    """Return the filename and body of the first document, which must be the 8-K."""
-    match = re.search(r"<DOCUMENT>(.*?)<TEXT>(.*?)</TEXT>\s*</DOCUMENT>", submission, re.DOTALL)
-    if not match:
+def documents(submission: str, form: str) -> list[tuple[str, str]]:
+    """Return the name and body of the filing itself, then of each press release (EX-99)."""
+    found: list[tuple[str, str]] = []
+    for match in DOCUMENT.finditer(submission):
+        kinds = _tag_values(match[1], "TYPE")
+        if not found and kinds != [form]:
+            raise InvalidFilingError(f"first document is not the {form}")
+        if found and not (kinds and kinds[0].startswith("EX-99")):
+            continue
+        names = _tag_values(match[1], "FILENAME")
+        is_safe = len(names) == 1 and SAFE_FILENAME.fullmatch(names[0])
+        if not found and not is_safe:
+            raise InvalidFilingError("unsafe or missing document filename")
+        if is_safe and not match[2].lstrip().startswith("<PDF>"):
+            found.append((names[0], match[2]))
+    if not found:
         raise InvalidFilingError("main document not found")
-    if _tag_values(match[1], "TYPE") != [FORM_TYPE]:
-        raise InvalidFilingError("first document is not the 8-K")
-    filenames = _tag_values(match[1], "FILENAME")
-    if len(filenames) != 1 or not SAFE_FILENAME.fullmatch(filenames[0]):
-        raise InvalidFilingError("unsafe or missing document filename")
-    return filenames[0], match[2]
+    return found
 
 
 class _TextExtractor(HTMLParser):

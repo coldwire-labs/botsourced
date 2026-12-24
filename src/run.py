@@ -1,4 +1,4 @@
-"""Pipeline entry point: collect, discover, dedup, match, verify, then submit for review.
+"""Pipeline entry point: collect, discover, dedup, find and check quotes, submit for review.
 
     python -m src.run pipeline [--dry-run]
     python -m src.run export
@@ -13,12 +13,13 @@ Exits with 1 if something needs fixing, so that GitHub emails the maintainers.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
 import traceback
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -32,20 +33,31 @@ from src import (
     collect_warn,
     config,
     discover,
+    evidence,
     export,
     match,
     public_files,
+    second_check,
+    sites,
     verify,
 )
-from src.airtable import AirtableClient, AirtableError, Candidate, Entry, InvalidRecordError
+from src.airtable import (
+    AirtableClient,
+    AirtableError,
+    Candidate,
+    Entry,
+    InvalidRecordError,
+    SourcedQuote,
+)
 from src.collect_edgar import Filing
 from src.collect_warn import SOURCE_NOTES, Notice, is_known_block
 from src.common import name_words
-from src.headcount import read_headcount
+from src.headcount import choose_scope, read_headcount
 from src.public_files import BACKFILL, CLEANUP, EXPORT, PIPELINE, SEARCH_JOBS
 
 SEEN_PATH = airtable.REPO / config.SEEN_CSV
 LOGS_PATH = airtable.REPO / config.RUN_LOGS
+WARN_NOTICE = "WARN notice"
 MAX_NOTICES_LISTED = 20
 # How much text a second source may add to a record that waits for review.
 MAX_ADDED_NOTES = 1_500
@@ -63,7 +75,10 @@ class Lead:
     layoff_source: str
     employees: int | None
     workforce_fraction: float | None = None
+    scope: str = config.SCOPE_US
     is_filing_date: bool = False
+    # The URL and text of each page of the announcement that code has read.
+    pages: list[evidence.PageText] = field(default_factory=list, repr=False)
     # Lines for the reviewer.
     notes: list[str] = field(default_factory=list)
     # Found by the discovery search, on its own or as well as in an official source.
@@ -85,7 +100,12 @@ class Lead:
 
     @property
     def is_from_discovery(self) -> bool:
-        return self.layoff_source in (discover.COMPANY_STATEMENT, discover.NEWS)
+        return self.layoff_source in (sites.COMPANY_STATEMENT, sites.NEWS)
+
+    @property
+    def is_only_a_notice(self) -> bool:
+        """Tell whether a WARN notice is all there is. Notices don't give a reason."""
+        return self.layoff_source == WARN_NOTICE and not self.is_announced
 
     @property
     def is_in_scope(self) -> bool:
@@ -110,7 +130,9 @@ class Report:
         self.job = job
         if job in SEARCH_JOBS:
             self.values["dollars"] = f"{Decimal(0):.4f}"
-        if job == BACKFILL:
+        if job == PIPELINE:
+            self.values["edgar_days_done"] = []
+        elif job == BACKFILL:
             self.values |= {"weeks_searched": [], "weeks_done": []}
         elif job == EXPORT:
             self.values |= {"added": [], "withdrawn": [], "rejections": []}
@@ -194,7 +216,7 @@ def _warn_lead(pages: list[list[Notice]]) -> Lead:
         layoff_announced=min(notice.notice_date for notice in chosen),
         layoff_date=first.layoff_date,
         layoff_url=pdf_url or first.source_url,
-        layoff_source="WARN notice",
+        layoff_source=WARN_NOTICE,
         employees=_total(chosen),
         notes=notes,
     )
@@ -221,7 +243,7 @@ def _describe_notice(notice: Notice) -> str:
 
 
 def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
-    """Return a layoff for each 8-K that gives one clear size."""
+    """Return a layoff for each filing that gives one clear size."""
     leads: list[Lead] = []
     for filing in filings:
         size = read_headcount(filing.excerpt)
@@ -229,10 +251,12 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
             report.counts["edgar_no_clear_headcount"] += 1
             report.detail(f"no clear headcount: {filing.company} {filing.url}")
             continue
+        scope = choose_scope(filing.excerpt, size.sentences, size.employees)
         notes = [
-            "Layoff source verified by provenance: SEC 8-K Item 2.05, accession "
+            f"Layoff source verified by provenance: SEC {filing.form}, accession "
             f"{filing.accession}, filed {filing.filing_date}, fetched from sec.gov.",
             "CHECK: Layoff Date is the filing date, not the layoff date.",
+            *discover.scope_notes(scope),
             "CHECK: the headcount or % of workforce was read by fixed rules from this text:",
             *(f'"{sentence}"' for sentence in size.sentences),
         ]
@@ -242,9 +266,11 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
                 layoff_announced=filing.filing_date,
                 layoff_date=filing.filing_date,
                 layoff_url=filing.url,
-                layoff_source="SEC 8-K",
+                layoff_source=f"SEC {filing.form}",
                 employees=size.employees,
                 workforce_fraction=size.workforce_fraction,
+                scope=scope,
+                pages=list(filing.pages),
                 is_filing_date=True,
                 notes=notes,
             )
@@ -273,6 +299,7 @@ def add_second_source(main: Lead, other: Lead) -> None:
     if other.layoff_announced < main.layoff_announced:
         note += " CHECK: this is earlier than Layoff Announced. The statement must be older still."
     main.notes.append(note)
+    main.pages += other.pages
     main.other_in_scope |= other.is_in_scope
 
 
@@ -338,9 +365,14 @@ def note_possible_duplicates(leads: Iterable[Lead], seen: Iterable[str]) -> None
                 )
 
 
-def priority(lead: Lead) -> tuple[bool, bool, int, str]:
-    """Order leads for the search: just announced, then unknown headcount, then the largest."""
+def priority(lead: Lead) -> tuple[bool, bool, bool, bool, int, str]:
+    """Order leads for the search. A bare WARN notice comes last, and a mention of AI first.
+
+    Then come newly announced layoffs, those with an unknown headcount, and the largest.
+    """
     return (
+        lead.is_only_a_notice,
+        not evidence.mentions_ai(lead.pages),
         not lead.is_announced,
         lead.employees is not None,
         -(lead.employees or 0),
@@ -351,21 +383,47 @@ def priority(lead: Lead) -> tuple[bool, bool, int, str]:
 # --- Collecting ---
 
 
-def collect_leads(today: date, report: Report) -> dict[str, Lead]:
-    """Read every official source. One that fails is recorded, and the others are kept."""
+def read_edgar_days(logs: Path, today: date) -> set[date]:
+    """Return the days whose SEC filings were already handled, from recent pipeline logs."""
+    oldest = f"{today - timedelta(days=config.EDGAR_LOOKBACK_DAYS + 1)}"
+    days: set[date] = set()
+    for path in logs.glob(f"*-{PIPELINE}.json"):
+        # A log's name starts with its date. Older logs have no list of days.
+        if path.name >= oldest:
+            log = json.loads(path.read_bytes())
+            days.update(map(date.fromisoformat, log.get("edgar_days_done", [])))
+    return days
+
+
+def collect_leads(
+    today: date, report: Report, skip: Collection[date] = ()
+) -> tuple[dict[str, Lead], dict[date, set[str]]]:
+    """Read every official source. One that fails is recorded, and the others are kept.
+
+    Also returns the IDs of the layoffs found in each day of SEC filings that was read.
+    """
     leads: list[Lead] = []
-    for name, collect in (("edgar", _collect_edgar), ("warn", _collect_warn)):
+    filed: dict[date, set[str]] = {}
+    for name, collect in (
+        ("edgar", lambda: _collect_edgar(today, report, skip, filed)),
+        ("warn", lambda: _collect_warn(today, report)),
+    ):
         try:
-            leads += collect(today, report)
+            leads += collect()
         except Exception as error:  # Any error, even a bug, must not lose the other source.
             report.error(f"{name}_failed: {collect_edgar.failure_kind(error)}")
             report.detail(f"{name}: {error}")
-    return merge_leads(leads, report)
+    return merge_leads(leads, report), filed
 
 
-def _collect_edgar(today: date, report: Report) -> list[Lead]:
+def _collect_edgar(
+    today: date, report: Report, skip: Collection[date], filed: dict[date, set[str]]
+) -> list[Lead]:
     start = today - timedelta(days=config.EDGAR_LOOKBACK_DAYS)
-    found = collect_edgar.collect(start, today)
+    found = collect_edgar.collect(start, today, skip=skip)
+    if found.failure:
+        report.error(f"edgar_failed: {collect_edgar.failure_kind(found.failure)}")
+        report.detail(f"edgar: {found.failure}")
     # Today's index comes out in the evening, so only earlier days are missing.
     missing = [day for day in found.missing_days if day < today - timedelta(days=1)]
     report.counts["edgar_filings"] = len(found.filings)
@@ -375,7 +433,13 @@ def _collect_edgar(today: date, report: Report) -> list[Lead]:
         report.warnings.append("edgar_missing_days")
     for rejection in found.rejections:
         report.detail(f"skipped {rejection.source}: {rejection.reason}")
-    return edgar_leads(found.filings, report)
+    leads = edgar_leads(found.filings, report)
+    filed |= {day: set() for day in found.days_read}
+    for lead in leads:
+        # A name without words has no ID. merge_leads() counts it, and it can't be used.
+        if lead.is_in_scope and name_words(lead.company):
+            filed.setdefault(lead.layoff_announced, set()).add(lead.candidate_id)
+    return leads
 
 
 def _collect_warn(today: date, report: Report) -> list[Lead]:
@@ -403,11 +467,15 @@ def read_notices(start: date, end: date, report: Report) -> list[Notice]:
 
 
 def discover_leads(
-    matcher: match.Matcher, today: date, report: Report, start: date | None = None
+    matcher: match.Matcher,
+    today: date,
+    report: Report,
+    start: date | None = None,
+    focus: str = discover.AI_AND_TECH,
 ) -> list[Lead]:
     """Look for newly announced layoffs. A failure here must not lose the official sources."""
     try:
-        found = discover.discover(matcher, today, start=start)
+        found = discover.discover(matcher, today, start=start, focus=focus)
     except Exception as error:
         report.error("discovery_crashed", error)
         return []
@@ -432,13 +500,15 @@ def announced_lead(item: discover.Discovery) -> Lead:
         layoff_source=item.source,
         employees=item.employees,
         workforce_fraction=item.workforce_fraction,
+        scope=item.scope,
+        pages=[(item.url, item.text)] if item.text else [],
         notes=list(item.notes),
         is_announced=True,
     )
 
 
-def add_usage(report: Report, used: match.MatchResult | discover.DiscoveryResult) -> None:
-    """Add to the run's totals. Discovery and the statement searches share one budget."""
+def add_usage(report: Report, used: match.Usage | discover.DiscoveryResult) -> None:
+    """Add to the run's totals. Discovery and the other requests share one budget."""
     report.values["searches"] += used.searches
     report.values["input_tokens"] += used.input_tokens
     report.values["output_tokens"] += used.output_tokens
@@ -462,6 +532,13 @@ def write_seen(path: Path, seen: dict[str, str]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def add_seen(path: Path, seen: dict[str, str], done: Iterable[str], today: date) -> None:
+    """Add layoffs to the seen list. One that a seed looked at again keeps its first date."""
+    new = [identifier for identifier in sorted(done) if identifier not in seen]
+    if new:
+        write_seen(path, seen | dict.fromkeys(new, today.isoformat()))
+
+
 # --- The pipeline ---
 
 
@@ -477,36 +554,188 @@ def sign_in(report: Report, **caps: Any) -> match.Matcher | None:
         return None
 
 
-def search(
-    matcher: match.Matcher | None, leads: list[Lead], report: Report
-) -> match.MatchResult:
-    """Look for a statement for each lead, in order, within the caps in config.py."""
-    if not leads:
-        return match.MatchResult()
-    if matcher is None:
-        report.counts["waiting"] += len(leads)
-        return match.MatchResult()
+class Settled(Exception):
+    """A layoff that needs no more work. The message is a fixed text, safe for the log."""
+
+
+def research_leads(
+    matcher: match.Matcher | None, leads: list[Lead], max_leads: int, report: Report
+) -> tuple[list[Candidate], dict[str, str]]:
+    """Look for quotes for each lead, in order, within the caps in config.py.
+
+    Returns the candidates, and why each other finished lead has none, by Candidate ID.
+    """
+    candidates: list[Candidate] = []
+    settled: dict[str, str] = {}
+    left = len(leads)
+    for lead in leads[:max_leads]:
+        if matcher is None or not matcher.has_room(config.MATCH_RESERVE_DOLLARS):
+            break
+        try:
+            candidates.append(research(matcher, lead, report))
+        except Settled as reason:
+            settled[lead.candidate_id] = str(reason)
+        except (match.RequestFailedError, match.SearchFailedError) as error:
+            _claude_failed(error, report)
+            if getattr(error, "is_final", False):
+                break
+            continue
+        except UnusableCheckError as error:
+            report.counts["second_check_unusable"] += 1
+            report.warnings.append("second_check_unusable")
+            report.reasons[f"second check: {error}"] += 1
+            continue
+        except Exception as error:  # A bug must not lose the other leads.
+            report.error("research_crashed", error)
+            continue
+        left -= 1
+    report.counts["waiting"] += left
+    if matcher is not None:
+        add_usage(report, matcher.used)
+    return candidates, settled
+
+
+class UnusableCheckError(Exception):
+    """The second model's answer broke its format, so the lead must wait."""
+
+
+def _claude_failed(error: Exception, report: Report) -> None:
+    report.counts["claude_failures"] += 1
+    report.error(f"claude_failed: {_failure_type(str(error))}")
+    report.detail(f"Claude failed: {error}")
+
+
+def research(matcher: match.Matcher, lead: Lead, report: Report) -> Candidate:
+    """Find and check a quote about AI, then a people-first statement if the budget allows.
+
+    Raises Settled if the layoff can't be an entry.
+    """
+    size = size_text(lead)
+    pages = evidence.trim_pages(lead.pages, size.split()[0])
     try:
-        found = matcher.match(lead.event for lead in leads)
-    except Exception as error:
-        report.error("claude_failed", error)
-        report.counts["waiting"] += len(leads)
-        return match.MatchResult()
-    add_usage(report, found)
-    report.counts["statements_found"] = len(found.statements)
-    report.counts["no_statement"] = len(found.not_found)
-    report.counts["invalid_answers"] = len(found.rejections)
-    report.counts["claude_failures"] = len(found.failures)
-    report.counts["waiting"] += len(found.not_searched)
-    for problem in found.rejections:
-        report.reasons[f"invalid answer: {problem.reason}"] += 1
-        report.detail(f"invalid answer for {problem.event.company}: {problem.reason}")
-    for problem in found.failures:
-        report.error(f"claude_failed: {_failure_type(problem.reason)}")
-        report.detail(f"Claude failed for {problem.event.company}: {problem.reason}")
-    for event in found.not_found:
-        report.detail(f"no statement found: {event.company}")
-    return found
+        found = evidence.find(matcher, lead.event, size, pages)
+    except match.InvalidAnswerError as error:
+        report.counts["invalid_answers"] += 1
+        report.reasons[f"invalid AI answer: {error}"] += 1
+        report.detail(f"invalid AI answer for {lead.company}: {error}")
+        raise Settled(f"AI quote refused: {error}") from None
+    if found is None:
+        report.counts["no_ai_quote"] += 1
+        report.detail(f"no AI quote found: {lead.company}")
+        raise Settled("no link to AI found")
+    report.counts["ai_quotes_found"] += 1
+    checked = check_page(found.statement, report)
+    if isinstance(checked, str):
+        raise Settled(f"AI quote page failed: {checked}")
+    try:
+        opinion = second_check.check_label(matcher, found.statement, checked.text, size, pages)
+    except match.InvalidAnswerError as error:
+        report.detail(f"second check for {lead.company}: {error}")
+        raise UnusableCheckError(str(error)) from None
+    if opinion.problem:
+        count_opinion("second_check_rejected", opinion, lead, report)
+        raise Settled(f"second check refused the AI quote: {opinion.problem}")
+    label = second_check.weaker(found.label, opinion.label)
+    was_lowered = label != found.label
+    outcome = "second_check_lowered" if was_lowered else "second_check_confirmed"
+    count_opinion(outcome, opinion, lead, report)
+    notes = [
+        *page_notes("AI quote", "AI Statement Date", checked, found.site_check),
+        f"CHECK: AI Link is {label}."
+        + (f" The first search said {found.label}." if was_lowered else "")
+        + f" Second check by {config.SECOND_CHECK_MODEL}: {opinion.reason}",
+    ]
+    statement, more = find_people_first(matcher, lead, report)
+    return to_candidate(lead, label, found.statement, statement, [*notes, *more])
+
+
+def find_people_first(
+    matcher: match.Matcher, lead: Lead, report: Report
+) -> tuple[match.Statement | None, list[str]]:
+    """Look for a people-first statement. The entry goes ahead without one, with a note why."""
+    if not matcher.has_room(config.STATEMENT_RESERVE_DOLLARS):
+        return None, _without("this run had no budget left to search for one")
+    report.counts["statement_searches"] += 1
+    try:
+        found = matcher.find_statement(lead.event)
+        if found is None:
+            return None, _without("none was found")
+        checked = check_page(found, report)
+        if isinstance(checked, str):
+            return None, _without(f"the page of the one found failed its check: {checked}")
+        opinion = second_check.check_statement(matcher, found, checked.text)
+    except match.InvalidAnswerError as error:
+        report.counts["invalid_answers"] += 1
+        report.reasons[f"invalid statement answer: {error}"] += 1
+        return None, _without(f"an answer could not be used: {error}")
+    except (match.RequestFailedError, match.SearchFailedError) as error:
+        _claude_failed(error, report)
+        return None, _without("the search or its check did not work")
+    if opinion.problem:
+        count_opinion("second_check_rejected", opinion, lead, report)
+        return None, _without(f"the second check refused the one found: {opinion.problem}")
+    count_opinion("second_check_confirmed", opinion, lead, report)
+    report.counts["statements_used"] += 1
+    site_check = sites.quote_check(found.url, lead.company) or ""
+    notes = page_notes("Statement", "Statement Date", checked, site_check)
+    if found.statement_date >= lead.layoff_date:
+        # Possible when a notice was filed late.
+        notes.append("CHECK: the statement was made on or after Layoff Date.")
+    notes.append(f"Second check of the statement: {opinion.reason}")
+    return found, notes
+
+
+def _without(reason: str) -> list[str]:
+    return [f"No people-first statement: {reason}."]
+
+
+def count_opinion(
+    outcome: str, opinion: second_check.Opinion, lead: Lead, report: Report
+) -> None:
+    report.counts[outcome] += 1
+    if opinion.problem:
+        report.reasons[f"second check: {opinion.problem}"] += 1
+    report.detail(f"{outcome}: {lead.company}: {opinion.reason}")
+
+
+def size_text(lead: Lead) -> str:
+    """Describe a layoff's size. The first word is the number as a page would write it."""
+    fraction = lead.workforce_fraction
+    percent = f"{fraction * 100:.4g}% of the workforce" if fraction else ""
+    if lead.employees is None:
+        return percent or "unknown"
+    return f"{lead.employees:,} employees" + (f", {percent}" if percent else "")
+
+
+def check_page(statement: match.Statement, report: Report) -> verify.Verification | str:
+    """Check that a quote is on its page. Returns the reason if it can't be used."""
+    checked = verify.verify(statement)
+    report.counts[checked.status.value] += 1
+    if checked.reason:
+        report.reasons[f"{checked.status.value}: {checked.reason}"] += 1
+    report.detail(
+        f"{checked.status.value}: {statement.event.company}, {statement.url} {checked.reason}"
+    )
+    if checked.status not in (verify.Status.VERIFIED, verify.Status.NEEDS_REVIEW):
+        return checked.reason
+    # The second check must read the page, so a PDF can't be used.
+    return checked if checked.text else checked.reason or "the page has no text"
+
+
+def page_notes(
+    name: str, date_field: str, checked: verify.Verification, site_check: str
+) -> list[str]:
+    """Return what the reviewer must know about a quote's page."""
+    if checked.reason:
+        notes = [f"CHECK: {name} page needs review: {checked.reason}."]
+    else:
+        day = f"{checked.checked_at:%Y-%m-%d}"
+        notes = [f"{name} page verified {day}: quote and company found."]
+    if site_check:
+        notes.append(f"{name} page. {site_check}")
+    if checked.has_statement_date is False:
+        notes.append(f"CHECK: {date_field} is Claude's. It was not found on the page.")
+    return notes
 
 
 def _failure_type(reason: str) -> str:
@@ -517,59 +746,34 @@ def _failure_type(reason: str) -> str:
     return f"{known[1]} HTTP {known[2]}" if known[2] else known[1]
 
 
-def check_statements(
-    statements: Iterable[match.Statement], leads: dict[match.LayoffEvent, Lead], report: Report
-) -> tuple[list[Candidate], dict[match.LayoffEvent, str]]:
-    """Check each statement's page. Return the candidates, and why the others did not pass."""
-    candidates: list[Candidate] = []
-    refused: dict[match.LayoffEvent, str] = {}
-    for statement in statements:
-        try:
-            checked = verify.verify(statement)
-        except Exception as error:  # A bug must not lose the other statements.
-            report.error("verify_crashed", error)
-            continue
-        report.counts[checked.status.value] += 1
-        if checked.reason:
-            report.reasons[f"{checked.status.value}: {checked.reason}"] += 1
-        report.detail(
-            f"{checked.status.value}: {statement.event.company}, {statement.url} {checked.reason}"
-        )
-        if checked.status in (verify.Status.VERIFIED, verify.Status.NEEDS_REVIEW):
-            candidates.append(to_candidate(leads[statement.event], statement, checked))
-        else:
-            refused[statement.event] = checked.reason
-    return candidates, refused
-
-
 def to_candidate(
-    lead: Lead, statement: match.Statement, checked: verify.Verification
+    lead: Lead,
+    label: str,
+    ai: match.Statement,
+    statement: match.Statement | None,
+    notes: list[str],
 ) -> Candidate:
-    if checked.reason:
-        page = f"CHECK: statement page needs review: {checked.reason}."
-    else:
-        page = f"Statement page verified {checked.checked_at:%Y-%m-%d}: quote and company found."
-    lines = [page, *lead.notes]
-    if statement.statement_date >= lead.layoff_date:
-        # Possible when a notice was filed late.
-        lines.insert(1, "CHECK: the statement was made on or after Layoff Date.")
-    if checked.has_statement_date is False:
-        lines.insert(1, "CHECK: Statement Date is Claude's. It was not found on the page.")
-    notes = "\n".join(lines)
     entry = Entry(
         company=lead.company,
-        quote=statement.quote,
-        speaker=statement.speaker,
-        statement_date=statement.statement_date,
-        statement_url=statement.url,
+        scope=lead.scope,
         layoff_announced=lead.layoff_announced,
         layoff_date=lead.layoff_date,
         layoff_url=lead.layoff_url,
         layoff_source=lead.layoff_source,
+        ai_link=label,
+        ai=_said(ai),
         employees_cut=lead.employees,
         workforce_fraction=lead.workforce_fraction,
+        statement=_said(statement) if statement else None,
     )
-    return Candidate(entry, statement.confidence, notes[: airtable.MAX_NOTES_LENGTH])
+    text = "\n".join([*notes, *lead.notes])[: airtable.MAX_NOTES_LENGTH]
+    return Candidate(entry, ai.confidence, text)
+
+
+def _said(statement: match.Statement) -> SourcedQuote:
+    return SourcedQuote(
+        statement.quote, statement.speaker, statement.statement_date, statement.url
+    )
 
 
 def merge_into_pending(
@@ -646,22 +850,22 @@ def _is_other_source(lead: Lead, record: airtable.PendingRecord, is_new: bool) -
         return True
     # Seen before. Each kind of source is added once, and news adds nothing to a statement.
     is_weaker = (lead.layoff_source, record.layoff_source) == (
-        discover.NEWS,
-        discover.COMPANY_STATEMENT,
+        sites.NEWS,
+        sites.COMPANY_STATEMENT,
     )
     return also_reported(lead.layoff_source) not in record.notes and not is_weaker
 
 
 def submit(
     candidates: list[Candidate], client: AirtableClient | None, today: date, report: Report
-) -> list[str]:
-    """Create the candidates in Airtable. Return the IDs that it now holds.
+) -> dict[str, str]:
+    """Create the candidates in Airtable. Return the IDs that it now holds, each with a result.
 
     Without a client, as in a dry run, the entry rules are checked and nothing is sent.
     """
     report.counts["candidates"] = len(candidates)
     if not candidates:
-        return []
+        return {}
     if client is None:
         for candidate in candidates:
             try:
@@ -673,19 +877,21 @@ def submit(
                 for name, value in fields.items():
                     for line in str(value).splitlines():
                         report.detail(f"{name}: {line}")
-        return []
+        return {}
     try:
         result = airtable.create_candidates(candidates, client, today)
     except AirtableError as error:
         report.error("airtable_failed", error)
         # Airtable's errors are safe to show, and say what to fix.
         report.reasons[f"airtable: {error}"] += 1
-        return []
+        return {}
     report.counts["created"] = len(result.created)
     report.counts["already_in_airtable"] = len(result.already_present)
     for rejection in result.rejections:
         _refuse(rejection.reason, report)
-    return result.created + result.already_present
+    return dict.fromkeys(result.created, backfill.SENT) | dict.fromkeys(
+        result.already_present, "already has a record in Airtable, which was not changed"
+    )
 
 
 def _refuse(reason: str, report: Report) -> None:
@@ -695,7 +901,9 @@ def _refuse(reason: str, report: Report) -> None:
         report.error("candidate_refused")
 
 
-def run_pipeline(report: Report, dry_run: bool = False, seen_path: Path = SEEN_PATH) -> None:
+def run_pipeline(
+    report: Report, dry_run: bool = False, seen_path: Path = SEEN_PATH, logs: Path = LOGS_PATH
+) -> None:
     """Find new candidates. A dry run makes no Airtable calls and changes no files."""
     today = report.started.date()
     # All of these are checked first, before anything is spent.
@@ -711,25 +919,39 @@ def run_pipeline(report: Report, dry_run: bool = False, seen_path: Path = SEEN_P
         report.reasons[f"setup: {_setup_problem(error)}"] += 1
         return
     try:
-        done = find_candidates(client, seen, today, report)
+        done = find_candidates(client, seen, today, report, logs)
     finally:
         report.values["airtable_calls"] = client.request_count if client else 0
     if done and not dry_run:
         try:
-            write_seen(seen_path, seen | dict.fromkeys(done, today.isoformat()))
+            add_seen(seen_path, seen, done, today)
         except OSError as error:
             report.error("seen_not_written", error)
 
 
 def find_candidates(
-    client: AirtableClient | None, seen: dict[str, str], today: date, report: Report
+    client: AirtableClient | None,
+    seen: dict[str, str],
+    today: date,
+    report: Report,
+    logs: Path = LOGS_PATH,
 ) -> list[str]:
     """Run every step. Return the IDs of the layoffs that need no more work."""
-    official = collect_leads(today, report)
+    try:
+        skip = read_edgar_days(logs, today)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        report.error("logs_unreadable", error)
+        skip = set()
+    official, filed = collect_leads(today, report, skip)
     matcher = sign_in(report)
-    announced = discover_leads(matcher, today, report) if matcher else []
+    # Each day's two runs look in different places.
+    is_morning = report.started.astimezone(backfill.NEW_YORK).hour < 12
+    focus = discover.AI_AND_TECH if is_morning else discover.EVERYTHING_ELSE
+    announced = discover_leads(matcher, today, report, focus=focus) if matcher else []
     leads = fold_discoveries(official, announced, seen)
     done = handle_leads(client, matcher, leads, seen, today, report)
+    settled = seen.keys() | done.keys()
+    report.values["edgar_days_done"] = [f"{day}" for day in sorted(filed) if filed[day] <= settled]
     return sorted(done)
 
 
@@ -740,7 +962,7 @@ def handle_leads(
     seen: dict[str, str],
     today: date,
     report: Report,
-    max_candidates: int = config.MAX_CANDIDATES_PER_RUN,
+    max_leads: int = config.MATCH_MAX_COMPANIES_PER_RUN,
 ) -> dict[str, str]:
     """Take layoffs from dedup to review. Return each new ID that needs no more work, and why."""
     new = choose_new(leads, seen, report)
@@ -750,18 +972,11 @@ def handle_leads(
         merged, held = merge_into_pending(in_scope, new, seen, client, report)
         new = [lead for lead in new if lead.candidate_id not in merged | held]
     note_possible_duplicates(new, seen)
-    found = search(matcher, new, report)
-    by_event = {lead.event: lead for lead in new}
-    # The caps already allow fewer companies than this.
-    statements = found.statements[:max_candidates]
-    candidates, refused = check_statements(statements, by_event, report)
+    # Anything not settled, such as after a failed request, is tried again in the next run.
+    candidates, settled = research_leads(matcher, new, max_leads, report)
     done = dict.fromkeys(merged, "added to a record that already waits for review")
-    done |= dict.fromkeys(submit(candidates, client, today, report), backfill.SENT)
-    # Anything else, such as a failed request, is tried again in the next run.
-    settled = dict.fromkeys(found.not_found, "no human-first statement found")
-    settled |= {item.event: f"statement refused: {item.reason}" for item in found.rejections}
-    settled |= {event: f"statement page failed: {reason}" for event, reason in refused.items()}
-    done |= {by_event[event].candidate_id: reason for event, reason in settled.items()}
+    done |= submit(candidates, client, today, report)
+    done |= settled
     # An announcement that was folded into a layoff is finished when that layoff is.
     for lead in leads:
         if lead.candidate_id in done:
@@ -797,9 +1012,12 @@ def choose_new(leads: list[Lead], seen: dict[str, str], report: Report) -> list[
 def run_backfill(
     report: Report, mode: str, logs: Path = LOGS_PATH, seen_path: Path = SEEN_PATH
 ) -> None:
-    """Look for layoffs of the past year, within caps of its own. Started by hand only."""
+    """Look for past layoffs, within caps of its own. Started by hand only."""
     now = report.started
     report.values["mode"] = mode
+    if mode == backfill.WEEKS and config.BACKFILL_WEEKS_PAUSED:
+        report.error("backfill_refused: the weeks mode is paused")
+        return
     client: AirtableClient | None = None
     caps = {
         backfill.WEEKS: config.AIRTABLE_MAX_REQUESTS_BACKFILL,
@@ -821,7 +1039,7 @@ def run_backfill(
         report.error("setup_failed", error)
         report.reasons[f"setup: {_setup_problem(error)}"] += 1
         return
-    dollars = backfill.dollars_left(history, now)
+    dollars = backfill.dollars_left(history)
     if mode == backfill.WEEKS:
         report.values["weeks_left"] = len(backfill.weeks_left(history))
         if not backfill.weeks_left(history):
@@ -847,7 +1065,7 @@ def run_backfill(
         # Written even after a crash, so that nothing is searched or created twice.
         if done:
             try:
-                write_seen(seen_path, seen | dict.fromkeys(sorted(done), now.date().isoformat()))
+                add_seen(seen_path, seen, done, now.date())
             except OSError as error:
                 report.error("seen_not_written", error)
 
@@ -884,7 +1102,7 @@ def backfill_weeks(
     if leads:
         left = dollars - Decimal(report.values["dollars"])
         limit = config.BACKFILL_MAX_COMPANIES_PER_RUN
-        matcher = sign_in(report, max_dollars=left, max_companies=limit)
+        matcher = sign_in(report, max_dollars=left)
         today = report.started.date()
         done |= handle_leads(client, matcher, leads, seen, today, report, limit)
     # A week is finished when each of its layoffs is. Otherwise it is searched once more.
@@ -910,8 +1128,12 @@ def backfill_seeds(
     done: dict[str, str],
     report: Report,
 ) -> None:
-    """Check the layoffs in the Seeds table, and write what became of each one."""
+    """Check the layoffs in the Seeds table, and write what became of each one.
+
+    A seed may look again at a layoff that is in the seen list, but not at a published one.
+    """
     try:
+        published = airtable.read_committed_ids()
         rows = airtable.read_seeds(client)
     except AirtableError as error:
         _airtable_failed(error, report)
@@ -923,16 +1145,18 @@ def backfill_seeds(
         if isinstance(lead, str):
             results[record_id] = lead
             report.reasons[f"seed: {lead}"] += 1
-        elif lead.candidate_id in seen:
-            results[record_id] = "already looked at: this company and layoff month"
+        elif lead.candidate_id in published:
+            results[record_id] = "already published: this company and layoff month"
         else:
             leads[record_id] = lead
     if leads:
         limit = config.BACKFILL_MAX_COMPANIES_PER_RUN
-        matcher = sign_in(report, max_dollars=dollars, max_companies=limit)
-        unique = list(merge_leads(leads.values(), report).values())
+        matcher = sign_in(report, max_dollars=dollars)
+        unique = merge_leads(leads.values(), report)
+        others = {identifier: day for identifier, day in seen.items() if identifier not in unique}
         today = report.started.date()
-        done |= handle_leads(client, matcher, unique, seen, today, report, limit)
+        leads_to_do = list(unique.values())
+        done |= handle_leads(client, matcher, leads_to_do, others, today, report, limit)
         # One without an answer, such as after a failed request, stays blank for the next run.
         results |= {
             record_id: done[lead.candidate_id]
@@ -1098,7 +1322,7 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
     options = parser.parse_args(arguments)
     dry_run = getattr(options, "dry_run", False)
     jobs: dict[str, Callable[[Report], None]] = {
-        PIPELINE: lambda report: run_pipeline(report, dry_run),
+        PIPELINE: lambda report: run_pipeline(report, dry_run, logs=logs),
         EXPORT: run_export,
         CLEANUP: run_cleanup,
         BACKFILL: lambda report: run_backfill(report, options.mode, logs),

@@ -13,6 +13,12 @@ SEC_TIMEOUT_SECONDS = 30
 SEC_MAX_ATTEMPTS = 3
 SEC_BACKOFF_SECONDS = 2.0
 
+# Which filings are read. A 6-K comes from a foreign company and has no items.
+SEC_ITEMS = ("2.02", "2.05", "7.01", "8.01")
+SEC_MAX_FILING_BYTES = 60_000_000
+# A layoff dated earlier than this before the filing is an old one.
+EDGAR_NEW_DAYS = 30
+
 # State WARN notices.
 WARN_USER_AGENT = SEC_USER_AGENT
 WARN_MAX_BYTES = 25_000_000
@@ -30,6 +36,12 @@ WARN_NY_PAUSE_SECONDS = 10.0
 # Claude API. Prices are US dollars, from https://platform.claude.com/docs/en/about-claude/pricing
 CLAUDE_MODEL = "claude-haiku-5-5"
 CLAUDE_EFFORT = "medium"
+# The second, independent check. It reads the page and can only lower or reject a label.
+SECOND_CHECK_MODEL = "claude-sonnet-5-6"
+SECOND_CHECK_EFFORT = "medium"
+# Its thinking counts toward this limit too.
+SECOND_CHECK_MAX_TOKENS = 3_000
+SECOND_CHECK_PRICES = (Decimal("2"), Decimal("10"))
 # Applies to each model call. One request with searches makes several calls.
 CLAUDE_MAX_TOKENS = 8_000
 CLAUDE_TIMEOUT_SECONDS = 90
@@ -40,11 +52,23 @@ CLAUDE_PRICES = (Decimal("0.10"), Decimal("0.50"))
 CLAUDE_LONG_PROMPT_PRICES = (Decimal("0.50"), Decimal("2.50"))
 
 # Spending caps. Raising any of them needs maintainer approval and an update to docs/SETUP.md.
-MATCH_MAX_SEARCHES_PER_COMPANY = 3
+# The AI evidence search goes first for each layoff, then the people-first search.
+EVIDENCE_MAX_SEARCHES = 2
+MATCH_MAX_SEARCHES_PER_COMPANY = 2
 MATCH_MAX_COMPANIES_PER_RUN = 4
-MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.20")
-# Set aside before each company. The run stops if this would pass the ceiling above.
+MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.18")
+# Counted for one request whose real cost is unknown, such as after a timeout.
+MATCH_REQUEST_DOLLARS = Decimal("0.035")
+# Set aside before each layoff, for the AI evidence search and the second check. The run stops
+# if this would pass the ceiling above.
 MATCH_RESERVE_DOLLARS = Decimal("0.07")
+# Set aside before the people-first search and its check. Without it, the entry has no statement.
+STATEMENT_RESERVE_DOLLARS = Decimal("0.05")
+
+# AI evidence. The quote may be this many days before or after the announcement.
+EVIDENCE_WINDOW_DAYS = 92
+# How much page text goes with one request.
+EVIDENCE_MAX_TEXT = 12_000
 
 # The discovery search for newly announced layoffs. One request per run, which shares the
 # ceiling above and goes first. The same rule applies to raising its cap.
@@ -66,9 +90,10 @@ COMPANY_STATEMENT_DOMAINS = (
 # The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
 BACKFILL_MAX_DOLLARS = Decimal("5.00")
 BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
-BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("2.50")
-# Months with a cap of their own. December 2026 has only 8 days of scheduled runs.
-BACKFILL_MONTH_DOLLARS = {"2026-12": Decimal("5.00")}
+BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("1.80")
+# The weeks mode is paused. The weeks already searched used the old entry rule, so they would
+# have to be searched again.
+BACKFILL_WEEKS_PAUSED = True
 BACKFILL_MAX_COMPANIES_PER_RUN = 10
 BACKFILL_MAX_WEEKS_PER_RUN = 4
 BACKFILL_MAX_TRIES_PER_WEEK = 2
@@ -95,6 +120,43 @@ MATCH_BLOCKED_DOMAINS = (
     "twitter.com",
     "x.com",
     "youtube.com",
+)
+# Sites whose terms don't allow automated reading. Never searched for or fetched.
+NO_FETCH_DOMAINS = ("techcrunch.com",)
+# The only news sites that may support an entry, besides the company's own pages. Adding one
+# needs maintainer approval.
+MAJOR_OUTLETS = (
+    "abcnews.com",
+    "abcnews.go.com",
+    "apnews.com",
+    "asia.nikkei.com",
+    "axios.com",
+    "bbc.co.uk",
+    "bbc.com",
+    "bloomberg.com",
+    "cbc.ca",
+    "cbsnews.com",
+    "cnbc.com",
+    "cnn.com",
+    "dw.com",
+    "economist.com",
+    "fortune.com",
+    "ft.com",
+    "latimes.com",
+    "marketwatch.com",
+    "nbcnews.com",
+    "npr.org",
+    "nytimes.com",
+    "politico.com",
+    "reuters.com",
+    "seattletimes.com",
+    "straitstimes.com",
+    "theglobeandmail.com",
+    "theguardian.com",
+    "theverge.com",
+    "usatoday.com",
+    "washingtonpost.com",
+    "wsj.com",
 )
 
 # Checking source pages. The whole check covers DNS, redirects and the retry.
@@ -149,7 +211,6 @@ DISCOVERY_LOOKBACK_DAYS = 3
 # Scope: a layoff counts if it reaches either of these.
 MIN_EMPLOYEES = 50
 MIN_WORKFORCE_FRACTION = 0.05
-MAX_CANDIDATES_PER_RUN = 5
 # The same company seen this many months either side may be the same layoff.
 DUPLICATE_MONTHS = 3
 
@@ -174,7 +235,11 @@ FIELD_EMPLOYEES = "Employees Cut"
 FIELD_WORKFORCE = "% of Workforce"
 FIELD_LAYOFF_URL = "Layoff URL"
 FIELD_LAYOFF_SOURCE = "Layoff Source"
-FIELD_AI_CONFIRMED = "Confirmed AI-Related"
+FIELD_SCOPE = "Scope"
+FIELD_AI_LINK = "AI Link"
+FIELD_AI_QUOTE = "AI Quote"
+FIELD_AI_SPEAKER = "AI Speaker"
+FIELD_AI_DATE = "AI Statement Date"
 FIELD_AI_URL = "AI Statement URL"
 FIELD_STATUS = "Status"
 FIELD_CANDIDATE_ID = "Candidate ID"
@@ -183,8 +248,15 @@ FIELD_NOTES = "Reviewer Notes"
 # A formula added by hand after setup. Never written.
 FIELD_GAP = "Gap (weeks)"
 
-# The Seeds table also has Company, Layoff URL and Layoff Announced, with the names above.
-FIELD_US_EMPLOYEES = "US Employees Cut"
+# The Seeds table also has Company, Layoff URL, Layoff Announced and Employees Cut, as above.
 FIELD_RESULT = "Result"
 
-LAYOFF_SOURCES = ("SEC 8-K", "WARN notice", "Company statement", "News")
+LAYOFF_SOURCES = ("SEC 8-K", "WARN notice", "Company statement", "News", "SEC 6-K")
+SCOPE_US = "US"
+SCOPE_WORLDWIDE = "Worldwide"
+SCOPE_OUTSIDE_US = "Outside US"
+SCOPES = (SCOPE_US, SCOPE_WORLDWIDE, SCOPE_OUTSIDE_US)
+# The strongest first.
+AI_CITED = "AI cited"
+AI_IN_CONTEXT = "AI in context"
+AI_LINKS = (AI_CITED, AI_IN_CONTEXT)

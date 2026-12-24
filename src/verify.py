@@ -4,8 +4,8 @@ The page must be reachable now and contain the quote word for word. It should al
 company. Anything that code can't settle is marked needs_review for a person.
 
 The URL and the page are untrusted. Only public addresses on port 443 are contacted, and every
-redirect is checked again. Page text is only compared: it is never run, sent to a model, or
-copied into a reason.
+redirect is checked again. Page text is only compared here: it is never run or copied into a
+reason. second_check.py later shows it to a model, as data.
 
 Passing does not show who said the quote or what they meant. A person still checks that.
 """
@@ -20,7 +20,7 @@ import ssl
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from html.parser import HTMLParser
@@ -118,6 +118,8 @@ class Verification:
     checked_at: datetime
     # Whether the page shows the statement's date. None if no page's text was read.
     has_statement_date: bool | None = None
+    # The page's text, for the second check. Empty if there was none to read.
+    text: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,8 @@ def check_page_url(url: str) -> str:
         raise RefusedError(str(error)) from error
     if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise RefusedError("URL is social media")
+    if on_domain(host, config.NO_FETCH_DOMAINS):
+        raise RefusedError("URL is on a site that this project never reads")
     return host
 
 
@@ -543,6 +547,7 @@ def verify(statement: Statement, client: PageClient | None = None) -> Verificati
     checked_at = datetime.now(UTC)
     final_url = None
     date_found = None
+    text = ""
     try:
         page = client.get(statement.url)
         final_url = page.url
@@ -554,4 +559,4 @@ def verify(statement: Statement, client: PageClient | None = None) -> Verificati
         status, reason = Status.FAILED, str(error)
     except UnreachableError as error:
         status, reason = Status.UNREACHABLE, str(error)
-    return Verification(statement, status, reason, final_url, checked_at, date_found)
+    return Verification(statement, status, reason, final_url, checked_at, date_found, text)

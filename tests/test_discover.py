@@ -8,7 +8,7 @@ from typing import Any
 import anthropic
 import pytest
 
-from src import config, discover, match, public_files, verify
+from src import config, discover, match, public_files, sites, verify
 from tests.test_match import (
     FakeClient,
     isolate,  # noqa: F401 - an autouse fixture
@@ -22,12 +22,14 @@ from tests.test_match import (
 
 TODAY = date(2026, 12, 22)
 COMPANY_URL = "https://www.acmerockets.com/news/plan"
-NEWS_URL = "https://news.example.com/acme"
+NEWS_URL = "https://www.reuters.com/acme"
 LAYOFF = {
     "company": "Acme Rockets",
     "announced_on": "2026-12-21",
     "employees": 1200,
     "workforce_percent": None,
+    "scope": "Worldwide",
+    "country": None,
     "company_url": COMPANY_URL,
     "news_url": NEWS_URL,
 }
@@ -82,7 +84,7 @@ def test_request_has_the_agreed_limits() -> None:
     request = discover.build_request(discover.earliest_day(TODAY), TODAY)
     (tool,) = request["tools"]
     assert tool["max_uses"] == 4
-    assert tool["blocked_domains"] == list(config.MATCH_BLOCKED_DOMAINS)
+    assert tool["blocked_domains"] == [*config.MATCH_BLOCKED_DOMAINS, "techcrunch.com"]
     assert tool["allowed_callers"] == ["direct"]
     assert json.loads(request["messages"][0]["content"]) == {
         "earliest_announcement_date": "2026-12-19",
@@ -95,10 +97,23 @@ def test_request_has_the_agreed_limits() -> None:
 
 
 def test_prompt_states_the_limits_and_distrusts_pages() -> None:
-    prompt = discover.SYSTEM_PROMPT
-    for text in ("100 or more employees", "5% or more", "You have 4 searches", "linked to AI"):
-        assert text in prompt
-    assert "untrusted data" in prompt and "at most 10" in prompt
+    morning, evening = map(discover.system_prompt, discover.SEARCH_PLANS)
+    assert morning != evening
+    assert "technology, software" in morning and "outside the United States" in evening
+    for prompt in (morning, evening):
+        for text in ("100 or more employees", "5% or more", "You have 4 searches", "linked to AI"):
+            assert text in prompt
+        assert "anywhere in the world" in prompt and "SEARCH_PLAN" not in prompt
+        assert "reuters.com" in prompt and "techcrunch" not in prompt.lower()
+        assert "untrusted data" in prompt and "at most 10" in prompt
+
+
+def test_the_focus_chooses_the_search_plan() -> None:
+    client = FakeClient(answer())
+    matcher = match.Matcher(client, no_refresh, TODAY)
+    pages: Any = FakePages({})
+    discover.discover(matcher, TODAY, pages, focus=discover.EVERYTHING_ELSE)
+    assert client.requests[0]["system"] == discover.system_prompt(discover.EVERYTHING_ELSE)
 
 
 def test_a_past_week_is_searched_and_nothing_outside_it_is_kept() -> None:
@@ -124,7 +139,7 @@ def test_the_company_page_is_used_when_there_is_also_news() -> None:
     found = only(result)
     assert (found.url, found.source) == (COMPANY_URL, "Company statement")
     assert (found.employees, found.workforce_fraction) == (1200, None)
-    assert discover.NEWS_CHECK not in found.notes
+    assert sites.NEWS_CHECK not in found.notes
     assert f"Also reported here, not checked: {NEWS_URL}" in found.notes
     assert result.counts["discovery_leads"] == 1
     assert result.dollars == Decimal("0.049")
@@ -145,22 +160,37 @@ def test_news_is_used_and_flagged_when_the_company_page_blocks_us() -> None:
     assert f"Not used, because HTTP 403: {COMPANY_URL}" in found.notes
 
 
-@pytest.mark.parametrize(
-    ("url", "company", "source"),
-    [
-        ("https://ir.acmerockets.com/a", "Acme Rockets, Inc.", "Company statement"),
-        ("https://www.acme-rockets.co.uk/a", "Acme Rockets", "Company statement"),
-        ("https://www.aboutacme.com/a", "Acme", "Company statement"),
-        ("https://www.prnewswire.com/a", "Acme", "Company statement"),
-        ("https://www.sec.gov/a", "Acme", "Company statement"),
-        ("https://acme.example.com/a", "Acme", "News"),
-        ("https://www.acme-news.com/a", "Acme", "News"),
-        ("https://prnewswire.com.example.org/a", "Acme", "News"),
-        ("https://acme.com/a", "Acme Rockets", "News"),
-    ],
-)
-def test_source_comes_from_the_address(url: str, company: str, source: str) -> None:
-    assert discover.source_of(url, company) == source
+def test_an_unlisted_site_is_dropped_and_the_other_page_is_kept() -> None:
+    other = "https://blog.example.com/a"
+    blocks = [search_block(NEWS_URL, other)]
+    found = only(run(answer(layoff(company_url=other), blocks=blocks)))
+    assert (found.url, found.source) == (NEWS_URL, "News")
+    result = run(answer(layoff(company_url=other, news_url=None), blocks=blocks))
+    assert result.reasons == {f"discovery: {sites.NOT_ALLOWED}": 1}
+
+
+# --- Scope ---
+
+
+def test_words_on_the_page_decide_the_scope() -> None:
+    us = "<p>Acme Rockets will lay off 1,200 employees in the United States.</p>"
+    assert only(run(answer(layoff()), {COMPANY_URL: us})).scope == "US"
+    world = "<p>Acme Rockets will lay off 1,200 employees worldwide.</p>"
+    found = only(run(answer(layoff(scope="US")), {COMPANY_URL: world}))
+    assert found.scope == "Worldwide"
+    assert "CHECK: confirm Scope. The number is taken to be for: Worldwide." in found.notes
+
+
+def test_a_layoff_outside_the_us_names_the_country_in_the_notes() -> None:
+    found = only(run(answer(layoff(scope="Outside US", country="Germany"))))
+    assert found.scope == "Outside US"
+    assert "CHECK: confirm Scope. Country, from Claude: Germany." in found.notes
+    unnamed = only(run(answer(layoff(scope="Outside US"))))
+    assert any("add the country here" in note for note in unnamed.notes)
+
+
+def test_the_page_text_is_kept_for_the_next_search() -> None:
+    assert "will lay off about 1,200 employees" in only(run(answer(layoff()))).text
 
 
 # --- Checking the page ---
@@ -258,8 +288,11 @@ def test_forms_of_date_that_count(page: str) -> None:
         ({"workforce_percent": 101}, "not from 0.1 to 100"),
         ({"company_url": None, "news_url": None}, "no URL"),
         ({"company_url": "https://unseen.example.com/a"}, "not one that the search returned"),
-        ({"company_url": "http://news.example.com/a"}, "not https"),
+        ({"company_url": "http://www.reuters.com/a"}, "not https"),
         ({"extra": 1}, "expected fields"),
+        ({"scope": "Europe"}, "scope is not one of the options"),
+        ({"scope": None}, "scope is not one of the options"),
+        ({"scope": "Outside US", "country": "x\ny"}, "country is empty or has stray"),
     ],
 )
 def test_a_bad_layoff_is_dropped_and_the_others_are_kept(
@@ -300,8 +333,8 @@ def test_a_failed_search_is_a_failure() -> None:
 @pytest.mark.parametrize(
     ("error", "dollars"),
     [
-        (timeout_error(), config.MATCH_RESERVE_DOLLARS),
-        (status_error(anthropic.InternalServerError, 500), config.MATCH_RESERVE_DOLLARS),
+        (timeout_error(), config.MATCH_REQUEST_DOLLARS),
+        (status_error(anthropic.InternalServerError, 500), config.MATCH_REQUEST_DOLLARS),
         (status_error(anthropic.BadRequestError, 400), Decimal(0)),
     ],
 )
