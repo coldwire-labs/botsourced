@@ -9,10 +9,8 @@ on:
         type: boolean
         default: true
   schedule:
-    - cron: "17 7 * * *"
-      timezone: "America/New_York"
-    - cron: "17 19 * * *"
-      timezone: "America/New_York"
+    - cron: "17 12 * * *"
+    - cron: "17 0 * * *"
 
 permissions:
   contents: read

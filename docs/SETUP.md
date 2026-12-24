@@ -108,7 +108,7 @@ The pipeline's own token can't add or change fields, so any later change to them
 
 Before the matching code is pushed:
 
-1. Finish with every old record in `Entries`: they have no AI evidence, so the export would refuse them. Delete them, including any published one whose row the push removes. Do the last steps close together, because the export runs every day at 12:23 PM.
+1. Finish with every old record in `Entries`: they have no AI evidence, so the export would refuse them. Delete them, including any published one whose row the push removes. Do the last steps close together, because the export runs every day at 17:23 UTC (12:23 PM in New York, or 1:23 PM during daylight saving).
 2. Add `Scope` and `AI Link` as single selects with the options above, spelled exactly like that.
 3. Add `AI Quote` (long text), `AI Speaker` (single line text) and `AI Statement Date` (date, ISO format, no time). `AI Statement URL` already exists.
 4. Add the option `SEC 6-K` to `Layoff Source`.
@@ -291,15 +291,15 @@ A manual pipeline run is a dry run unless you set `dry_run=false`.
 
 The schedules are on. Each one is under `on:` in its workflow file, and starts from the version on `main`:
 
-| Workflow | When, New York time | Cron |
-| --- | --- | --- |
-| `pipeline.yml` | 7:17 AM and 7:17 PM every day | `17 7 * * *` and `17 19 * * *` |
-| `export.yml` | 12:23 PM every day | `23 12 * * *` |
-| `cleanup.yml` | 2:37 PM every Sunday | `37 14 * * 0` |
+| Workflow | Cron, in UTC | New York, winter (EST) | New York, daylight saving (EDT) |
+| --- | --- | --- | --- |
+| `pipeline.yml` | `17 12 * * *` and `17 0 * * *` | 7:17 AM and 7:17 PM every day | 8:17 AM and 8:17 PM every day |
+| `export.yml` | `23 17 * * *` | 12:23 PM every day | 1:23 PM every day |
+| `cleanup.yml` | `37 19 * * 0` | 2:37 PM every Sunday | 3:37 PM every Sunday |
 
-- **To change a time,** edit the workflow file, `SCHEDULES` in `tests/test_workflows.py` and this table together.
+- **To change a time,** edit the workflow file, `SCHEDULES` in `tests/test_workflows.py`, `SCHEDULE` in `src/backfill.py` (the Airtable budget counts the runs from it) and this table together.
 - **To pause one,** run `gh workflow disable pipeline.yml`, and `gh workflow enable pipeline.yml` to start it again. While it is disabled, it can't be run by hand either.
-- **Time zone:** GitHub reads cron times in the [`timezone`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax) given, so daylight saving needs no change.
+- **Time zone:** the cron lines are plain UTC, without a `timezone` key. So runs move one hour later in New York time during daylight saving (March to November). The 00:17 UTC run is still the evening before in New York, all year, and the discovery search treats it as the evening run.
 - **Late or missing runs:** GitHub can [delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) when it is busy, mostly on the hour. Each run looks back several days, so the next one catches up.
 - **Scheduled pipeline runs are real runs,** not dry runs. They spend Claude credit and create `Pending` records. The dry-run default applies only when you start a run by hand.
 

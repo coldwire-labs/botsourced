@@ -80,8 +80,8 @@ def test_dollars_left(total: str, month: str, left: str) -> None:
 def test_scheduled_calls_left() -> None:
     # January 2027 has 31 days and 5 Sundays, like the worst month in docs/SETUP.md.
     assert backfill.scheduled_calls_left(datetime(2027, 1, 1, tzinfo=UTC)) == 885
-    # 8 days with one Sunday. The last run, on December 31 at 7:17 PM in New York, is in January
-    # in UTC, so it isn't counted.
+    # 8 days with one Sunday. December 24's 00:17 run is over, and the evening run of December 31
+    # in New York is at 00:17 UTC on January 1, so it isn't counted.
     december_24 = datetime(2026, 12, 24, 10, tzinfo=UTC)
     assert backfill.scheduled_calls_left(december_24) == 15 * 7 + 8 * 11 + 22
     late = datetime(2026, 12, 31, 23, tzinfo=UTC)
@@ -89,7 +89,7 @@ def test_scheduled_calls_left() -> None:
 
 
 def test_a_scheduled_run_that_may_be_late_still_counts() -> None:
-    due = datetime(2026, 12, 30, 17, 23, tzinfo=UTC)  # The export, at 12:23 PM.
+    due = datetime(2026, 12, 30, 17, 23, tzinfo=UTC)  # The export, at 17:23 UTC.
     before = backfill.scheduled_calls_left(due - timedelta(minutes=1))
     assert backfill.scheduled_calls_left(due + timedelta(hours=2)) == before
     assert backfill.scheduled_calls_left(due + timedelta(hours=4)) == before - 11

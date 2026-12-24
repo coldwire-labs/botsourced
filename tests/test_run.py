@@ -11,6 +11,7 @@ import pytest
 
 from src import (
     airtable,
+    backfill,
     collect_edgar,
     collect_warn,
     config,
@@ -935,13 +936,16 @@ def test_a_failure_partway_keeps_the_filings_read_before_it(world: World) -> Non
     assert len(world.rows()) == 1
 
 
+@pytest.mark.parametrize("day", [date(2026, 12, 25), date(2027, 7, 1)])  # Winter and summer time.
 @pytest.mark.parametrize(
-    ("hour", "focus"), [(12, discover.AI_AND_TECH), (23, discover.EVERYTHING_ELSE)]
+    ("hour", "focus"), [(12, discover.AI_AND_TECH), (0, discover.EVERYTHING_ELSE)]
 )
 def test_the_two_daily_runs_look_in_different_places(
-    hour: int, focus: str, world: World
+    hour: int, focus: str, day: date, world: World
 ) -> None:
-    item = run.Report("pipeline", NOW.replace(hour=hour))
+    """The run at 00:17 UTC is the evening run: in New York it is still the day before."""
+    assert (run.PIPELINE, hour, 17, None) in backfill.SCHEDULE
+    item = run.Report("pipeline", datetime(day.year, day.month, day.day, hour, 17, tzinfo=UTC))
     run.find_candidates(None, {}, TODAY, item, world.logs)
     assert world.focus == focus
 

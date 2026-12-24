@@ -14,11 +14,12 @@ WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").g
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
 TEST = "discovery-test.yml"
 CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)
-# The cron lines, all in New York time. commit.yml runs only when another workflow calls it.
+# The cron lines, all in UTC, which GitHub uses without a timezone key.
+# commit.yml runs only when another workflow calls it.
 SCHEDULES = {
-    "pipeline.yml": ["17 7 * * *", "17 19 * * *"],
-    "export.yml": ["23 12 * * *"],
-    "cleanup.yml": ["37 14 * * 0"],
+    "pipeline.yml": ["17 12 * * *", "17 0 * * *"],
+    "export.yml": ["23 17 * * *"],
+    "cleanup.yml": ["37 19 * * 0"],
     "backfill.yml": [],
     "commit.yml": [],
     TEST: [],
@@ -50,16 +51,15 @@ def test_security_rules(name: str) -> None:
 @pytest.mark.parametrize("name", WORKFLOWS)
 def test_schedules(name: str) -> None:
     text = WORKFLOWS[name]
-    expected = "".join(
-        f'    - cron: "{cron}"\n      timezone: "America/New_York"\n' for cron in SCHEDULES[name]
-    )
+    expected = "".join(f'    - cron: "{cron}"\n' for cron in SCHEDULES[name])
     triggers = text.split("\non:\n")[1].split("\npermissions:\n")[0]
     if expected:
         # The schedule is the last trigger, and it has nothing but these lines.
         assert triggers.startswith("  workflow_dispatch:\n")
         assert triggers.endswith(f"\n  schedule:\n{expected}")
     assert text.count("schedule:") == bool(expected)
-    assert text.count("cron:") == text.count("timezone:") == len(SCHEDULES[name])
+    assert text.count("cron:") == len(SCHEDULES[name])
+    assert "timezone:" not in text
 
 
 def test_the_backfill_budget_knows_every_scheduled_run() -> None:

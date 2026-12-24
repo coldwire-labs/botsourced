@@ -4,8 +4,7 @@ name: Export
 on:
   workflow_dispatch:
   schedule:
-    - cron: "23 12 * * *"
-      timezone: "America/New_York"
+    - cron: "23 17 * * *"
 
 permissions:
   contents: read
