@@ -10,7 +10,13 @@ import pytest
 
 from src import backfill, public_files
 
-WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
+# Temporary, and not part of the project: it only tests whether scheduled runs fire.
+IGNORED = "schedule-check.yml"
+WORKFLOWS = {
+    path.name: path.read_text()
+    for path in Path(".github/workflows").glob("*.yml")
+    if path.name != IGNORED
+}
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
 TEST = "discovery-test.yml"
 CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)

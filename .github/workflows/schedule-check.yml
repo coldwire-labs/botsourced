@@ -1,0 +1,16 @@
+# Temporary: tests whether scheduled runs fire in this repo. Delete it afterwards.
+name: Schedule check
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "schedule fired at $(date -u)"
