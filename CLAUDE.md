@@ -7,6 +7,7 @@ Project context for Claude Code. Read this before every task in this repo.
 - Never commit, push, tag or change git history. A maintainer reviews, commits and pushes every change.
 - Never start a workflow or make a live Claude or Airtable call.
 - For anything non-trivial, propose first and wait for approval.
+- Don't start subagents unless the maintainer asks. Do research and file reads inline.
 - Do only the task asked. If a task needs a design decision that is not covered here, stop and ask instead of guessing.
 - Never add a dependency without asking first. Prefer the standard library.
 - When done, report the pytest counts, the file list and any manual steps.
