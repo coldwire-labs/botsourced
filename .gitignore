@@ -219,3 +219,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# The scheduler (Cloudflare Wrangler)
+.wrangler/
+node_modules/
+.dev.vars*

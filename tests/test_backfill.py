@@ -79,20 +79,22 @@ def test_dollars_left(total: str, month: str, left: str) -> None:
 
 def test_scheduled_calls_left() -> None:
     # January 2027 has 31 days and 5 Sundays, like the worst month in docs/SETUP.md.
-    assert backfill.scheduled_calls_left(datetime(2027, 1, 1, tzinfo=UTC)) == 885
-    # 8 days with one Sunday. December 24's 00:17 run is over, and the evening run of December 31
-    # in New York is at 00:17 UTC on January 1, so it isn't counted.
+    assert backfill.scheduled_calls_left(datetime(2027, 1, 1, tzinfo=UTC)) == 854
+    # 8 days with one Sunday. The run at 9:45 UTC on December 24 may still be about to start.
     december_24 = datetime(2026, 12, 24, 10, tzinfo=UTC)
-    assert backfill.scheduled_calls_left(december_24) == 15 * 7 + 8 * 11 + 22
+    assert backfill.scheduled_calls_left(december_24) == 16 * 7 + 16 * 5 + 22
     late = datetime(2026, 12, 31, 23, tzinfo=UTC)
-    assert backfill.scheduled_calls_left(late) == 0
+    assert backfill.scheduled_calls_left(late) == 7  # The last pipeline run, at 22:45 UTC.
+    # In summer, New York is 4 hours behind UTC. June 30, 2027 is a Wednesday.
+    june_30 = datetime(2027, 6, 30, 4, tzinfo=UTC)
+    assert backfill.scheduled_calls_left(june_30) == 2 * 7 + 2 * 5
 
 
 def test_a_scheduled_run_that_may_be_late_still_counts() -> None:
-    due = datetime(2026, 12, 30, 17, 23, tzinfo=UTC)  # The export, at 17:23 UTC.
+    due = datetime(2026, 12, 30, 17, 45, tzinfo=UTC)  # The export, at 12:45 PM.
     before = backfill.scheduled_calls_left(due - timedelta(minutes=1))
     assert backfill.scheduled_calls_left(due + timedelta(hours=2)) == before
-    assert backfill.scheduled_calls_left(due + timedelta(hours=4)) == before - 11
+    assert backfill.scheduled_calls_left(due + timedelta(hours=4)) == before - 5
 
 
 def test_the_airtable_guard() -> None:

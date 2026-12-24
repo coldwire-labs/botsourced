@@ -3,8 +3,6 @@ name: Export
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "23 17 * * *"
 
 permissions:
   contents: read

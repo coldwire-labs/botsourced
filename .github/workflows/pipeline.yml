@@ -8,9 +8,6 @@ on:
         description: No Airtable calls and no commits. It still spends Claude credit.
         type: boolean
         default: true
-  schedule:
-    - cron: "17 12 * * *"
-    - cron: "17 0 * * *"
 
 permissions:
   contents: read

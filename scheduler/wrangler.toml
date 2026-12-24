@@ -1,0 +1,17 @@
+# The Cloudflare Worker that starts this repo's workflows. See "Schedules" in docs/SETUP.md.
+name = "botsourced-scheduler"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+# No public address: it only runs on its cron trigger.
+workers_dev = false
+preview_urls = false
+
+# Every hour at :45. schedule.mjs decides what is due, in New York time.
+# To pause everything, set this to [] and deploy. Removing the line does not pause it.
+[triggers]
+crons = ["45 * * * *"]
+
+# Keeps the logs, so that a failed run can be looked up in the dashboard.
+[observability]
+enabled = true

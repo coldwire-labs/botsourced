@@ -938,14 +938,14 @@ def test_a_failure_partway_keeps_the_filings_read_before_it(world: World) -> Non
 
 @pytest.mark.parametrize("day", [date(2026, 12, 25), date(2027, 7, 1)])  # Winter and summer time.
 @pytest.mark.parametrize(
-    ("hour", "focus"), [(12, discover.AI_AND_TECH), (0, discover.EVERYTHING_ELSE)]
+    ("hour", "focus"), [(4, discover.AI_AND_TECH), (17, discover.EVERYTHING_ELSE)]
 )
 def test_the_two_daily_runs_look_in_different_places(
     hour: int, focus: str, day: date, world: World
 ) -> None:
-    """The run at 00:17 UTC is the evening run: in New York it is still the day before."""
-    assert (run.PIPELINE, hour, 17, None) in backfill.SCHEDULE
-    item = run.Report("pipeline", datetime(day.year, day.month, day.day, hour, 17, tzinfo=UTC))
+    assert (run.PIPELINE, hour, 45, None) in backfill.SCHEDULE
+    started = datetime(day.year, day.month, day.day, hour, 45, tzinfo=backfill.NEW_YORK)
+    item = run.Report("pipeline", started.astimezone(UTC))
     run.find_candidates(None, {}, TODAY, item, world.logs)
     assert world.focus == focus
 
