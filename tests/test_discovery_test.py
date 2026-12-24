@@ -13,10 +13,12 @@ import anthropic
 import pytest
 
 from src import airtable, config, discover, match, public_files, run, verify
-from tests.test_discover import COMPANY_URL, NEWS_URL, FakePages, answer, layoff
+from src.collect_edgar import EdgarError
+from tests.test_discover import COMPANY_URL, NEWS_URL, FakePages, FakeSec, answer, layoff
 from tests.test_match import (
     FakeClient,
     isolate,  # noqa: F401 - an autouse fixture
+    search_block,
     search_error,
     status_error,
     timeout_error,
@@ -34,7 +36,7 @@ class Test:
 
     def __init__(self, logs: Path, capfd: pytest.CaptureFixture[str]) -> None:
         self.logs, self.capfd = logs, capfd
-        self.client = FakeClient(answer(RAW))
+        self.client = FakeClient(answer(RAW), answer())
         self.pages = FakePages({COMPANY_URL: TEXT, NEWS_URL: TEXT})
         self.shown = ""
 
@@ -58,6 +60,7 @@ def job(
     monkeypatch.setenv(run.TEST_COMPANY, "Acme")
     monkeypatch.setattr(anthropic, "Anthropic", lambda **options: test.client)
     monkeypatch.setattr(verify, "PageClient", lambda: test.pages)
+    monkeypatch.setattr(run, "SecLookup", lambda read: FakeSec())
     refuse = "The discovery test must not use Airtable"
     monkeypatch.setattr(run, "AirtableClient", lambda *args: pytest.fail(refuse))
     monkeypatch.setattr(airtable, "read_credentials", lambda *args: pytest.fail(refuse))
@@ -72,22 +75,27 @@ def test_a_company_that_is_found_passes(job: Test) -> None:
     assert (log["dollars"], log["searches"]) == ("0.0490", 4)
     assert set(log["counts"]) == set(public_files.DISCOVERY_COUNTS)
     assert "airtable_calls" not in log
-    (request,) = job.client.requests
-    assert request["system"] == discover.system_prompt(discover.AI_AND_TECH)
-    assert json.loads(request["messages"][0]["content"]) == {
-        "earliest_announcement_date": START,
-        "latest_announcement_date": END,
-    }
+    assert len(job.client.requests) == 2
+    for request, kind in zip(job.client.requests, ("listed", "open"), strict=True):
+        assert request["system"] == discover.system_prompt(discover.AI_AND_TECH, kind, 2)
+        assert json.loads(request["messages"][0]["content"]) == {
+            "earliest_announcement_date": START,
+            "latest_announcement_date": END,
+        }
 
 
 def test_the_plan_can_be_chosen(job: Test) -> None:
     _, log = job.go("--plan", "everything_else", "--", START, END)
     assert log["plan"] == "everything_else"
-    assert job.client.requests[0]["system"] == discover.system_prompt(discover.EVERYTHING_ELSE)
+    assert job.client.requests[0]["system"] == discover.system_prompt(
+        discover.EVERYTHING_ELSE, discover.LISTED, 2
+    )
 
 
 def test_a_company_that_claude_did_not_list(job: Test) -> None:
-    job.client = FakeClient(answer(layoff(company="Beta Boats", announced_on="2026-12-09")))
+    job.client = FakeClient(
+        answer(layoff(company="Beta Boats", announced_on="2026-12-09")), answer()
+    )
     code, log = job.go()
     assert code == 0
     assert (log["control"], log["control_reason"]) == ("control_not_returned", "")
@@ -108,7 +116,7 @@ def test_a_company_that_claude_did_not_list(job: Test) -> None:
 def test_a_refused_company_has_a_fixed_reason(
     raw: Any, pages: dict[str, Any] | None, reason: str, job: Test
 ) -> None:
-    job.client = FakeClient(answer(raw))
+    job.client = FakeClient(answer(raw), answer())
     if pages is not None:
         job.pages = FakePages(pages)
     code, log = job.go()
@@ -120,7 +128,9 @@ def test_nothing_shown_names_a_company_or_a_page(
 ) -> None:
     monkeypatch.setenv(run.TEST_COMPANY, "Acme Rockets")
     bad = RAW | {"employees": 3}
-    job.client = FakeClient(answer(bad, RAW, layoff(company="Beta Boats", announced_on=START)))
+    job.client = FakeClient(
+        answer(bad, RAW, layoff(company="Beta Boats", announced_on=START)), answer()
+    )
     job.go()
     for text in ("Acme", "acme", "Beta", "https:", "reuters", "1200", "1,200"):
         assert text not in job.shown
@@ -129,8 +139,8 @@ def test_nothing_shown_names_a_company_or_a_page(
 # --- The limit ---
 
 
-def test_a_request_over_the_limit_fails_the_run_and_still_gives_the_result(job: Test) -> None:
-    job.client = FakeClient(answer(RAW, input_tokens=101_000))
+def test_requests_over_the_limit_fails_the_run_and_still_gives_the_result(job: Test) -> None:
+    job.client = FakeClient(answer(RAW, input_tokens=250_000), answer())
     code, log = job.go()
     assert (code, log["errors"]) == (1, ["discovery_test_over_limit"])
     assert Decimal(log["dollars"]) > config.DISCOVERY_TEST_MAX_DOLLARS == Decimal("0.06")
@@ -149,13 +159,13 @@ def test_a_request_over_the_limit_fails_the_run_and_still_gives_the_result(job: 
         (answer(stop_reason="max_tokens"), "discovery_test_no_answer"),
     ],
 )
-def test_a_failed_request_is_not_repeated_and_gives_no_result(
+def test_after_a_failed_request_there_is_no_result(
     outcome: Any, error: str, job: Test
 ) -> None:
-    job.client = FakeClient(outcome)
+    job.client = FakeClient(outcome, answer(RAW))
     code, log = job.go()
     assert (code, log["errors"], log["control"]) == (1, [error], "")
-    assert len(job.client.requests) == 1
+    assert len(job.client.requests) == 2  # The failed one is not sent again.
 
 
 # --- Checks before anything is spent ---
@@ -222,3 +232,34 @@ def test_one_pass_is_enough() -> None:
 def test_the_commit_job_refuses_this_job() -> None:
     assert public_files.DISCOVERY_TEST not in public_files.JOBS
     assert public_files.main(["discovery-test", "a", "b"]) == 2
+
+
+def test_a_lead_without_a_source_is_unconfirmed(job: Test) -> None:
+    url = "https://www.tradepaper.example.com/a"
+    lead = RAW | {"company_url": None, "news_url": None, "lead_url": url}
+    job.client = FakeClient(answer(), answer(lead, blocks=[search_block(url)]))
+    code, log = job.go()
+    assert (code, log["control"]) == (0, "control_unconfirmed")
+    assert log["control_reason"] == "no SEC filing or allowed page found"
+    assert log["counts"]["discovery_unconfirmed"] == 1
+    assert log["counts"]["confirmation_searches"] == 0
+    assert len(job.client.requests) == 2
+    assert "tradepaper" not in job.shown and "Acme" not in job.shown
+
+
+def test_an_sec_failure_still_gives_a_result(job: Test, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "SecLookup", lambda read: FakeSec(EdgarError("x")))
+    url = "https://www.tradepaper.example.com/a"
+    lead = RAW | {"company_url": None, "news_url": None, "lead_url": url}
+    job.client = FakeClient(answer(), answer(lead, blocks=[search_block(url)]))
+    code, log = job.go()
+    assert (code, log["control"]) == (1, "control_unconfirmed")
+    assert [error.partition(":")[0] for error in log["errors"]] == ["sec_lookup_failed"]
+
+
+def test_unconfirmed_says_more_than_refused() -> None:
+    outcomes = [
+        discover.Outcome("Acme", "HTTP 403"),
+        discover.Outcome("Acme", "x", is_unconfirmed=True),
+    ]
+    assert run.find_control("Acme", outcomes) == ("control_unconfirmed", "x")

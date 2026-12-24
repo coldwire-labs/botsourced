@@ -15,7 +15,7 @@ import json
 import os
 import re
 import urllib.request
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -208,14 +208,22 @@ def refresh_identity_token(
 # Asking
 
 
-def search_tool(max_searches: int) -> dict[str, Any]:
+def search_tool(
+    max_searches: int, allowed: Sequence[str] = (), blocked: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Return the web search tool, for the allowed sites only or for all but the blocked ones.
+
+    The API takes one list or the other.
+    """
+    blocked = [*config.MATCH_BLOCKED_DOMAINS, *config.NO_FETCH_DOMAINS, *blocked]
+    sites_rule = {"allowed_domains": [*allowed]} if allowed else {"blocked_domains": blocked}
     return {
         "type": "web_search_20260318",
         "name": "web_search",
         "max_uses": max_searches,
         # Direct calls return every result's URL, which the answer is checked against.
         "allowed_callers": ["direct"],
-        "blocked_domains": [*config.MATCH_BLOCKED_DOMAINS, *config.NO_FETCH_DOMAINS],
+        **sites_rule,
     }
 
 

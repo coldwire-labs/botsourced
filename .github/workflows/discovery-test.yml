@@ -48,7 +48,8 @@ jobs:
       - name: Install packages
         run: python -m pip install --require-hashes -r requirements.txt
 
-      # One paid request. The run fails if it cost more than DISCOVERY_TEST_MAX_DOLLARS.
+      # Two paid requests, and no paid search to confirm a lead. The run fails if they cost more
+      # than DISCOVERY_TEST_MAX_DOLLARS.
       - name: Run the discovery test
         run: python -m src.run discovery-test --plan "$PLAN" -- "$START" "$END"
         env:

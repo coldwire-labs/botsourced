@@ -78,9 +78,13 @@ ENTRIES_COLUMNS = (
 
 # What became of the discovery search, in order. Totals only: nothing about a single company.
 DISCOVERY_COUNTS = (
-    # Before Claude's answer: different pages in the results, and those on a listed outlet or wire.
+    # Before Claude's answer: different pages in the results, then the same pages by kind of site.
     "discovery_results",
-    "discovery_results_listed",
+    "results_listed",
+    "results_wire",
+    "results_sec",
+    "results_blocked",
+    "results_other",
     # Claude's own count of the layoffs that it saw and did not list.
     "left_out_outside_dates",
     "left_out_no_exact_date",
@@ -92,9 +96,18 @@ DISCOVERY_COUNTS = (
     # After its answer.
     "discovery_found",
     "discovery_invalid",
+    # Leads from the second request that the first one had already given.
+    "discovery_repeated",
     "discovery_refused",
     "discovery_unreachable",
     "discovery_unchecked",
+    # Leads from other news sites: those that no page we may use confirmed, and what did confirm
+    # the others.
+    "discovery_unconfirmed",
+    "confirmed_sec",
+    "confirmed_company",
+    "confirmed_outlet",
+    "confirmation_searches",
     "discovery_leads",
 )
 # Every number in a pipeline log's "counts". The same rule applies.
@@ -180,8 +193,9 @@ PLANS = ("ai_and_tech", "everything_else")
 # What became of the test company, which the log never names.
 CONTROL_NOT_RETURNED = "control_not_returned"
 CONTROL_REFUSED = "control_refused"
+CONTROL_UNCONFIRMED = "control_unconfirmed"
 CONTROL_PASSED = "control_passed"
-CONTROLS = (CONTROL_NOT_RETURNED, CONTROL_REFUSED, CONTROL_PASSED)
+CONTROLS = (CONTROL_NOT_RETURNED, CONTROL_REFUSED, CONTROL_UNCONFIRMED, CONTROL_PASSED)
 
 
 class InvalidFileError(ValueError):

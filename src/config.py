@@ -6,7 +6,11 @@ from decimal import Decimal
 PROJECT_NAME = "Botsourced"
 
 # SEC EDGAR. The SEC allows 10 requests per second; we stay at half of that.
+SEC_DOMAIN = "sec.gov"
 SEC_ARCHIVES_URL = "https://www.sec.gov/Archives/"
+# The only two other addresses that are read: the list of companies, and one company's filings.
+SEC_COMPANIES_URL = "https://www.sec.gov/files/company_tickers.json"
+SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:0>10}.json"
 SEC_USER_AGENT = f"{PROJECT_NAME} corrections@coldwirelabs.com"
 SEC_MAX_REQUESTS_PER_SECOND = 5
 SEC_TIMEOUT_SECONDS = 30
@@ -18,6 +22,10 @@ SEC_ITEMS = ("2.02", "2.05", "7.01", "8.01")
 SEC_MAX_FILING_BYTES = 60_000_000
 # A layoff dated earlier than this before the filing is an old one.
 EDGAR_NEW_DAYS = 30
+# A filing can confirm a layoff if it was filed from this many days before the announcement to
+# this many after. A company has four business days to file an 8-K.
+SEC_CONFIRM_DAYS = (1, 6)
+SEC_CONFIRM_MAX_FILINGS = 5
 
 # State WARN notices.
 WARN_USER_AGENT = SEC_USER_AGENT
@@ -70,27 +78,31 @@ EVIDENCE_WINDOW_DAYS = 92
 # How much page text goes with one request.
 EVIDENCE_MAX_TEXT = 12_000
 
-# The discovery search for newly announced layoffs. One request per run, which shares the
-# ceiling above and goes first. The same rule applies to raising its cap.
+# The discovery search for newly announced layoffs. It shares the ceiling above and goes first.
+# The same rule applies to raising its cap. The searches are split evenly over two requests: one
+# for sites that can support an entry, and one for leads anywhere else.
 DISCOVERY_MAX_SEARCHES = 4
+# Paid searches for a page that confirms a lead, with one search each, and what each may cost.
+CONFIRM_MAX_SEARCHES_PER_RUN = 2
+CONFIRM_RESERVE_DOLLARS = Decimal("0.02")
 DISCOVERY_TIMEOUT_SECONDS = 180
 DISCOVERY_MIN_EMPLOYEES = 100
 DISCOVERY_MAX_LAYOFFS = 10
 # A limit on checking all the pages it found.
 DISCOVERY_CHECK_SECONDS = 240.0
-# The discovery test, started by hand for a past window. It makes one request. The API can't stop
+# The discovery test, started by hand for a past window. It makes two requests. The API can't stop
 # a request at a price, so a run that passes this limit fails after the fact.
 DISCOVERY_TEST_MAX_DOLLARS = Decimal("0.06")
 # As long as the pipeline's own window, both ends included.
 DISCOVERY_TEST_MAX_DAYS = 4
 # Sites where companies publish their own statements and filings.
-COMPANY_STATEMENT_DOMAINS = (
+PRESS_WIRES = (
     "accessnewswire.com",
     "businesswire.com",
     "globenewswire.com",
     "prnewswire.com",
-    "sec.gov",
 )
+COMPANY_STATEMENT_DOMAINS = (*PRESS_WIRES, SEC_DOMAIN)
 
 # The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
 BACKFILL_MAX_DOLLARS = Decimal("5.00")
@@ -128,6 +140,32 @@ MATCH_BLOCKED_DOMAINS = (
 )
 # Sites whose terms don't allow automated reading. Never searched for or fetched.
 NO_FETCH_DOMAINS = ("techcrunch.com",)
+# Never a lead: layoff trackers, aggregators, republishers, content farms, forums and blogs.
+LEAD_BLOCKED_DOMAINS = (
+    "aol.com",
+    "cheapism.com",
+    "cryptobriefing.com",
+    "digg.com",
+    "finance.yahoo.com",
+    "finimize.com",
+    "fourweekmba.com",
+    "ibtimes.co.uk",
+    "ibtimes.com",
+    "intellizence.com",
+    "layoffhedge.com",
+    "layoffs.fyi",
+    "medium.com",
+    "msn.com",
+    "news.ycombinator.com",
+    "officechai.com",
+    "quora.com",
+    "routenote.com",
+    "stockanalysis.com",
+    "substack.com",
+    "thelayoff.com",
+    "trueup.io",
+    "warntracker.com",
+)
 # The only news sites that may support an entry, besides the company's own pages. Adding one
 # needs maintainer approval.
 MAJOR_OUTLETS = (
@@ -145,16 +183,24 @@ MAJOR_OUTLETS = (
     "cnn.com",
     "dw.com",
     "economist.com",
+    "fastcompany.com",
+    "fiercebiotech.com",
     "fortune.com",
     "ft.com",
+    "gamedeveloper.com",
+    "geekwire.com",
+    "itv.com",
     "latimes.com",
     "marketwatch.com",
     "nbcnews.com",
     "npr.org",
     "nytimes.com",
+    "personneltoday.com",
     "politico.com",
+    "retaildive.com",
     "reuters.com",
     "seattletimes.com",
+    "siliconrepublic.com",
     "straitstimes.com",
     "theglobeandmail.com",
     "theguardian.com",
@@ -163,6 +209,29 @@ MAJOR_OUTLETS = (
     "washingtonpost.com",
     "wsj.com",
 )
+# These don't let Claude's search read them, as found on December 23, 2026. Its API refuses a
+# whole request that names one, so they are left out of the first discovery request. They stay
+# in MAJOR_OUTLETS, because a seed may still link to them.
+SEARCH_BLOCKED_OUTLETS = (
+    "apnews.com",
+    "bbc.co.uk",
+    "bbc.com",
+    "dw.com",
+    "economist.com",
+    "ft.com",
+    "latimes.com",
+    "marketwatch.com",
+    "nytimes.com",
+    "politico.com",
+    "reuters.com",
+    "straitstimes.com",
+    "theglobeandmail.com",
+    "theguardian.com",
+    "theverge.com",
+    "usatoday.com",
+    "wsj.com",
+)
+SEARCHABLE_OUTLETS = tuple(site for site in MAJOR_OUTLETS if site not in SEARCH_BLOCKED_OUTLETS)
 
 # Checking source pages. The whole check covers DNS, redirects and the retry.
 VERIFY_USER_AGENT = SEC_USER_AGENT

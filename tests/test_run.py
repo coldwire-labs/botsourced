@@ -95,6 +95,7 @@ class World:
         self.claude = FakeClaude(self.calls)
         self.skipped: Any = None
         self.focus = ""
+        self.sec: Any = None
 
     def give(self, name: str) -> Any:
         self.calls.append(name)
@@ -108,9 +109,10 @@ class World:
         return self.give("edgar")
 
     def discover(
-        self, matcher: Any, today: date, start: Any = None, focus: str = ""
+        self, matcher: Any, today: date, start: Any, focus: str, sec: Any, is_paid: bool
     ) -> discover.DiscoveryResult:
-        assert today == TODAY and start is None
+        assert today == TODAY and start is None and is_paid
+        self.sec = sec
         self.focus = focus
         return self.give("discovery")
 
@@ -588,7 +590,7 @@ def test_an_unsafe_log_is_not_written_or_shown(
     monkeypatch.setattr(
         run,
         "collect_leads",
-        lambda day, report, skip, seen: report.warnings.append("a\nb") or ({}, {}),
+        lambda day, report, skip, seen, filings: report.warnings.append("a\nb") or ({}, {}),
     )
     assert go(world) == 1
     assert list(world.logs.iterdir()) == []
@@ -1244,3 +1246,56 @@ def test_missing_credentials_exit_1(
     monkeypatch.delenv("AIRTABLE_BASE_ID")
     assert go(world, job) == 1
     assert world.log()["airtable_calls"] == 0
+
+
+# --- Leads that an SEC filing confirmed ---
+
+LEAD_NOTE = f"{discover.LEAD_NOTE} https://www.tradepaper.example.com/a"
+
+
+def confirmed(found: Filing) -> discover.Discovery:
+    notes = (LEAD_NOTE, discover.filing_note(found))
+    return announced(
+        found.company, url=found.url, source="SEC 8-K", employees=300, notes=notes, filing=found
+    )
+
+
+def test_a_lead_confirmed_by_a_filing_becomes_a_candidate(world: World) -> None:
+    world.warn.notices = []
+    world.discovery.found = [confirmed(filing(excerpt="Acme will cut 300 jobs."))]
+    assert go(world) == 0
+    (row,) = world.rows()
+    assert (row["Layoff Source"], row["Employees Cut"]) == ("SEC 8-K", 300)
+    assert LEAD_NOTE in row["Reviewer Notes"]
+    assert "Layoff source verified by provenance" in row["Reviewer Notes"]
+
+
+def test_the_same_filing_is_not_noted_as_a_second_source() -> None:
+    found = filing()
+    official = run.merge_leads(run.edgar_leads([found], report()), report())
+    (lead,) = run.fold_discoveries(official, [run.announced_lead(confirmed(found))], [])
+    text = "\n".join(lead.notes)
+    assert lead.is_announced and LEAD_NOTE in text
+    assert "also reported here" not in text and len(lead.pages) == 1
+
+
+def test_the_note_about_a_lead_moves_to_the_main_source() -> None:
+    official = run.merge_leads(run.warn_leads([notice()]), report())
+    item = announced(notes=(LEAD_NOTE, sites.NEWS_CHECK))
+    (lead,) = run.fold_discoveries(official, [run.announced_lead(item)], [])
+    text = "\n".join(lead.notes)
+    assert LEAD_NOTE in text and "also reported here" in text
+
+
+def test_filings_already_read_can_confirm_a_lead(world: World) -> None:
+    world.edgar.filings = [filing("Beta Boats Corp")]
+    assert go(world) == 0
+    (found,) = world.sec._read
+    assert found.company == "Beta Boats Corp"
+
+
+def test_a_failed_sec_lookup_fails_the_run_and_keeps_the_rest(world: World) -> None:
+    world.discovery = discover.DiscoveryResult(sec_failure="HTTP 503")
+    assert go(world) == 1
+    assert world.log()["errors"] == ["sec_lookup_failed: HTTP 503"]
+    assert len(world.rows()) == 1

@@ -39,6 +39,7 @@ MAX_HEADER_BYTES = 1_000_000
 PICTURES = b"<TYPE>GRAPHIC"
 READ_CHUNK_BYTES = 65_536
 
+SUBMISSIONS_URL = re.compile(r"https://data\.sec\.gov/submissions/CIK[0-9]{10}\.json")
 MASTER_NAME = re.compile(r"master\.([0-9]{8})\.idx")
 FILING_PATH = re.compile(r"edgar/data/([0-9]{1,10})/([0-9]{10}-[0-9]{2}-[0-9]{6})\.txt")
 SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+")
@@ -155,7 +156,15 @@ class EdgarClient:
 
         With stop_after, reading ends once that marker has been downloaded.
         """
-        url = config.SEC_ARCHIVES_URL + path
+        return self._get(config.SEC_ARCHIVES_URL + path, max_bytes, stop_after)
+
+    def get_data(self, url: str, max_bytes: int) -> str:
+        """Return the list of companies, or the list of one company's filings."""
+        if url != config.SEC_COMPANIES_URL and not SUBMISSIONS_URL.fullmatch(url):
+            raise EdgarError("Not one of the SEC addresses that this project reads")
+        return self._get(url, max_bytes, None)
+
+    def _get(self, url: str, max_bytes: int, stop_after: bytes | None) -> str:
         for attempt in range(1, config.SEC_MAX_ATTEMPTS + 1):
             try:
                 return _decode(self._request(url, max_bytes, stop_after))
@@ -394,19 +403,8 @@ def clean_line(value: str) -> str:
 
 def _fetch_filing(client: EdgarClient, row: IndexRow) -> Filing | None:
     """Return the filing, or None if nothing in it announces a layoff."""
-    folder = f"edgar/data/{row.cik}/{row.accession.replace('-', '')}/"
-    header = client.get(f"{folder}{row.accession}.hdr.sgml", MAX_HEADER_BYTES)
-    items = check_header(header, row)
-    if row.form == "8-K" and not set(items) & set(config.SEC_ITEMS):
-        return None
-    submission = client.get(
-        f"edgar/data/{row.cik}/{row.accession}.txt", config.SEC_MAX_FILING_BYTES, PICTURES
-    )
-    pages = tuple(
-        (config.SEC_ARCHIVES_URL + folder + name, _document_text(name, body))
-        for name, body in documents(submission, row.form)
-    )
-    found = _find_layoff(pages, ITEM_NUMBER in items, row.filing_date)
+    items, pages = read_pages(client, row)
+    found = _find_layoff(pages, ITEM_NUMBER in items, row.filing_date) if pages else None
     if not found:
         return None
     url, excerpt = found
@@ -420,6 +418,28 @@ def _fetch_filing(client: EdgarClient, row: IndexRow) -> Filing | None:
         excerpt=excerpt,
         pages=pages,
     )
+
+
+def read_pages(
+    client: EdgarClient, row: IndexRow
+) -> tuple[list[str], tuple[tuple[str, str], ...]]:
+    """Return a filing's items, and the URL and text of the filing and of each press release.
+
+    There are no pages for an 8-K without one of the items that this project reads.
+    """
+    folder = f"edgar/data/{row.cik}/{row.accession.replace('-', '')}/"
+    header = client.get(f"{folder}{row.accession}.hdr.sgml", MAX_HEADER_BYTES)
+    items = check_header(header, row)
+    if row.form == "8-K" and not set(items) & set(config.SEC_ITEMS):
+        return items, ()
+    submission = client.get(
+        f"edgar/data/{row.cik}/{row.accession}.txt", config.SEC_MAX_FILING_BYTES, PICTURES
+    )
+    pages = tuple(
+        (config.SEC_ARCHIVES_URL + folder + name, _document_text(name, body))
+        for name, body in documents(submission, row.form)
+    )
+    return items, pages
 
 
 def _find_layoff(

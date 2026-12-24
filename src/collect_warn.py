@@ -30,6 +30,7 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from src import config, xlsx
 from src.collect_edgar import clean_line, failure_kind
 from src.common import parse_url
+from src.robots import robots_allow
 
 CA_DOMAIN = "edd.ca.gov"
 CA_PAGE = "https://edd.ca.gov/en/jobs_and_training/Layoff_Services_WARN/"
@@ -76,7 +77,6 @@ NY_FILE = f"https://{TABLEAU_HOST}/views/{NY_WORKBOOK}/WARN.csv?:embed=y&:showVi
 TABLEAU_URLS = (TABLEAU_ROBOTS, NY_FILE)
 NY_EMBED = re.compile(rf"(?:^|[/=\"'\s]){NY_WORKBOOK}/")
 NY_COUNT = "number of affected workers"
-ROBOTS_NAME = config.PROJECT_NAME.lower()
 
 # For the reviewer, about where a state's notices come from.
 SOURCE_NOTES = {
@@ -680,45 +680,6 @@ def embeds_workbook(page: str) -> bool:
     reader.close()
     # Scripts write a slash as \\/ and links can write it as %2F.
     return any(NY_EMBED.search(unquote(text).replace("\\/", "/")) for text in reader.found)
-
-
-def robots_allow(text: str, url: str) -> bool:
-    """Tell whether a robots.txt lets us read a URL, by the rules of RFC 9309.
-
-    Python's own parser ignores the * and $ wildcards, so it could miss a rule against us.
-    """
-    groups: dict[str, list[tuple[str, str]]] = {}
-    names: list[str] = []
-    in_rules = False
-    for line in text.lstrip("\ufeff").splitlines():
-        key, colon, value = line.partition("#")[0].partition(":")
-        key, value = key.strip().lower(), value.strip()
-        if not colon:
-            continue
-        if key == "user-agent":
-            if in_rules:
-                names, in_rules = [], False
-            names.append(value.lower())
-            groups.setdefault(value.lower(), [])
-        elif key in ("allow", "disallow"):
-            in_rules = True
-            for name in names:
-                groups[name].append((key, value))
-    parts = urlsplit(url)
-    path = unquote(f"{parts.path}?{parts.query}" if parts.query else parts.path)
-    matches = [
-        (len(rule), key == "allow")
-        for key, rule in groups.get(ROBOTS_NAME, groups.get("*", []))
-        if rule and _robots_match(unquote(rule), path)
-    ]
-    # The longest rule wins, and "allow" wins a tie.
-    return max(matches, default=(0, True))[1]
-
-
-def _robots_match(rule: str, path: str) -> bool:
-    end = "$" if rule.endswith("$") else ""
-    pattern = ".*".join(re.escape(part) for part in rule.removesuffix("$").split("*"))
-    return re.match(pattern + end, path) is not None
 
 
 def check_new_york_source(client: WarnClient) -> None:

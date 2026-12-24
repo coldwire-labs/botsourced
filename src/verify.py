@@ -31,6 +31,7 @@ from src import config
 from src.collect_edgar import clean_line
 from src.common import LEGAL_SUFFIXES, InvalidUrlError, on_domain, parse_url
 from src.match import Statement
+from src.robots import robots_allow
 
 HTTPS_PORT = 443
 READ_CHUNK_BYTES = 65_536
@@ -271,19 +272,48 @@ def default_context() -> ssl.SSLContext:
     return context
 
 
+ROBOTS_REFUSED = "robots.txt does not allow us"
+ROBOTS_UNREADABLE = "robots.txt could not be read"
+# The robots.txt of each news outlet that this run has asked for, or None if it can't be read.
+ROBOTS_CACHE: dict[str, str | None] = {}
+
+
 class PageClient:
-    """Fetches one page at a time, within limits on addresses, size and time."""
+    """Fetches one page at a time, within limits on addresses, size and time.
+
+    A news outlet's robots.txt is read first, and a page that it doesn't allow is not fetched.
+    """
 
     def __init__(self, context: ssl.SSLContext | None = None) -> None:
         self._context = context or default_context()
 
     def get(self, url: str) -> Page:
         """Return the page at a URL, retrying a temporary failure if there is time."""
+        return self._fetch(url, is_robots=False)
+
+    def _check_robots(self, url: str, host: str) -> None:
+        """Refuse a news outlet's page unless its robots.txt lets us read it."""
+        if not on_domain(host, config.MAJOR_OUTLETS):
+            return
+        if host not in ROBOTS_CACHE:
+            try:
+                text = self._fetch(f"https://{host}/robots.txt", is_robots=True).html or ""
+                # A web page here is a bot check or an error page, not a set of rules.
+                ROBOTS_CACHE[host] = None if text.lstrip("\ufeff \r\n\t").startswith("<") else text
+            except (RefusedError, UnreachableError):
+                ROBOTS_CACHE[host] = None
+        rules = ROBOTS_CACHE[host]
+        if rules is None:
+            raise UnreachableError(ROBOTS_UNREADABLE)
+        if not robots_allow(rules, url):
+            raise RefusedError(ROBOTS_REFUSED)
+
+    def _fetch(self, url: str, is_robots: bool) -> Page:
         deadline = Deadline(config.VERIFY_TOTAL_SECONDS)
         attempt = 1
         while True:
             try:
-                return self._follow(url, deadline)
+                return self._follow(url, deadline, is_robots)
             except TemporaryError:
                 no_time = deadline.left() <= config.VERIFY_BACKOFF_SECONDS
                 if attempt >= config.VERIFY_MAX_ATTEMPTS or no_time:
@@ -291,15 +321,18 @@ class PageClient:
             attempt += 1
             time.sleep(config.VERIFY_BACKOFF_SECONDS)
 
-    def _follow(self, url: str, deadline: Deadline) -> Page:
+    def _follow(self, url: str, deadline: Deadline, is_robots: bool) -> Page:
         for _ in range(config.VERIFY_MAX_REDIRECTS + 1):
-            found = self._request(url, deadline)
+            if not is_robots:
+                # Every address on the way is checked.
+                self._check_robots(url, check_page_url(url))
+            found = self._request(url, deadline, is_robots)
             if isinstance(found, Page):
                 return found
             url = found
         raise UnreachableError(f"more than {config.VERIFY_MAX_REDIRECTS} redirects")
 
-    def _request(self, url: str, deadline: Deadline) -> Page | str:
+    def _request(self, url: str, deadline: Deadline, is_robots: bool) -> Page | str:
         """Return the page, or the URL that it redirects to."""
         host = check_page_url(url)
         addresses = resolve(host, deadline.step())
@@ -313,14 +346,15 @@ class PageClient:
             target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             headers = {
                 "User-Agent": config.VERIFY_USER_AGENT,
-                "Accept": ", ".join(HTML_TYPES),
+                "Accept": "text/plain" if is_robots else ", ".join(HTML_TYPES),
                 "Accept-Encoding": "identity",
                 "Connection": "close",
             }
             connection.request("GET", target, headers=headers)
             with connection.getresponse() as response:
                 deadline.step()  # The timer can make cut headers look like complete ones.
-                return _read_response(response, url, deadline)
+                read = _read_robots if is_robots else _read_response
+                return read(response, url, deadline)
         except (OSError, http.client.HTTPException) as error:
             deadline.step()  # Out of time is the real reason if the timer caused this.
             if isinstance(error, ssl.SSLCertVerificationError):
@@ -350,6 +384,21 @@ def _read_response(response: http.client.HTTPResponse, url: str, deadline: Deadl
     if body.startswith(b"%PDF-"):
         return Page(url, None)
     return Page(url, decode(body, response.headers.get_content_charset()))
+
+
+def _read_robots(response: http.client.HTTPResponse, url: str, deadline: Deadline) -> Page | str:
+    """Return the rules. A site without the file has no rules. A site that refuses it might."""
+    if response.status in REDIRECT_CODES:
+        return _redirect_target(response.headers.get("Location"), url)
+    if response.status == 429 or response.status >= 500:
+        raise TemporaryError(f"HTTP {response.status}")
+    if 400 <= response.status < 500 and response.status not in (401, 403):
+        return Page(url, "")
+    if response.status != 200:
+        raise UnreachableError(f"HTTP {response.status}")
+    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+        raise UnreachableError("robots.txt is compressed, which was not requested")
+    return Page(url, _read_body(response, deadline).decode("utf-8", "replace"))
 
 
 def _redirect_target(location: str | None, url: str) -> str:

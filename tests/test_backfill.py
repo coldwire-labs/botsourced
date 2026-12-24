@@ -284,7 +284,7 @@ class World:
         self.airtable = FakeAirtable()
 
     def discover(
-        self, matcher: Any, end: date, start: date, focus: str
+        self, matcher: Any, end: date, start: date, focus: str, sec: Any, is_paid: bool
     ) -> discover.DiscoveryResult:
         assert (end - start).days == 6
         self.weeks.append(start.isoformat())
