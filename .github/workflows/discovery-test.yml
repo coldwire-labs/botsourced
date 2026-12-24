@@ -1,0 +1,64 @@
+# Tries the discovery search on a past window, to see how well it finds layoffs. Started by hand only.
+# It only prints totals: no Airtable, no artifact and no commit.
+# Never add an input for a company name: this repo's logs show every value a step is given.
+name: Discovery test
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: First announcement date, YYYY-MM-DD. The window can be up to 4 days.
+        type: string
+        required: true
+      end:
+        description: Last announcement date, YYYY-MM-DD.
+        type: string
+        required: true
+      plan:
+        description: Which of the pipeline's two search plans to use.
+        type: choice
+        options:
+          - ai_and_tech
+          - everything_else
+        default: ai_and_tech
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discovery-test
+
+jobs:
+  discovery-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Claude sign-in with Workload Identity Federation.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      # One paid request. The run fails if it cost more than DISCOVERY_TEST_MAX_DOLLARS.
+      - name: Run the discovery test
+        run: python -m src.run discovery-test --plan "$PLAN" -- "$START" "$END"
+        env:
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+          PLAN: ${{ inputs.plan }}
+          # The company to look for in the answer. GitHub hides it, and the code never prints it.
+          DISCOVERY_TEST_COMPANY: ${{ secrets.DISCOVERY_TEST_COMPANY }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/github-identity-token

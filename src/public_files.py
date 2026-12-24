@@ -26,8 +26,10 @@ EXPORT = "export"
 CLEANUP = "cleanup"
 BACKFILL = "backfill"
 JOBS = (PIPELINE, EXPORT, CLEANUP, BACKFILL)
+# Only prints its log. It is not in JOBS, so the commit job refuses anything from it.
+DISCOVERY_TEST = "discovery-test"
 # Jobs whose logs count what became of each layoff.
-SEARCH_JOBS = (PIPELINE, BACKFILL)
+SEARCH_JOBS = (PIPELINE, BACKFILL, DISCOVERY_TEST)
 
 MAX_FILE_BYTES = 20_000_000
 FOLDERS = ("data", "logs", config.RUN_LOGS)
@@ -74,7 +76,28 @@ ENTRIES_COLUMNS = (
     config.FIELD_CANDIDATE_ID,
 )
 
-# Every number in a pipeline log's "counts". Totals only: nothing about a single company.
+# What became of the discovery search, in order. Totals only: nothing about a single company.
+DISCOVERY_COUNTS = (
+    # Before Claude's answer: different pages in the results, and those on a listed outlet or wire.
+    "discovery_results",
+    "discovery_results_listed",
+    # Claude's own count of the layoffs that it saw and did not list.
+    "left_out_outside_dates",
+    "left_out_no_exact_date",
+    "left_out_no_size",
+    "left_out_too_small",
+    "left_out_not_confirmed",
+    "left_out_not_one_company",
+    "left_out_no_allowed_page",
+    # After its answer.
+    "discovery_found",
+    "discovery_invalid",
+    "discovery_refused",
+    "discovery_unreachable",
+    "discovery_unchecked",
+    "discovery_leads",
+)
+# Every number in a pipeline log's "counts". The same rule applies.
 COUNTS = (
     "edgar_filings",
     "edgar_skipped",
@@ -83,12 +106,7 @@ COUNTS = (
     "warn_notices",
     "warn_skipped",
     "warn_gaps",
-    "discovery_found",
-    "discovery_invalid",
-    "discovery_refused",
-    "discovery_unreachable",
-    "discovery_unchecked",
-    "discovery_leads",
+    *DISCOVERY_COUNTS,
     "unusable_company_names",
     "layoffs",
     "too_small",
@@ -96,7 +114,13 @@ COUNTS = (
     "new_layoffs",
     "merged_into_pending",
     "pending_notes_added",
+    # Not searched for, because WARN notices are the only source and they are too small.
+    "warn_under_250",
     "waiting",
+    # Layoffs that an AI evidence search was made for, by main source.
+    "searched_sec",
+    "searched_discovery",
+    "searched_warn",
     "ai_quotes_found",
     "no_ai_quote",
     "invalid_answers",
@@ -143,7 +167,21 @@ JOB_KEYS = {
         "seeds_read",
         "seeds_answered",
     ),
+    DISCOVERY_TEST: (
+        *(key for key in SEARCH_KEYS if key != "airtable_calls"),
+        "plan",
+        "window_start",
+        "window_end",
+        "control",
+        "control_reason",
+    ),
 }
+PLANS = ("ai_and_tech", "everything_else")
+# What became of the test company, which the log never names.
+CONTROL_NOT_RETURNED = "control_not_returned"
+CONTROL_REFUSED = "control_refused"
+CONTROL_PASSED = "control_passed"
+CONTROLS = (CONTROL_NOT_RETURNED, CONTROL_REFUSED, CONTROL_PASSED)
 
 
 class InvalidFileError(ValueError):
@@ -248,6 +286,10 @@ def _check_entry(row: dict[str, str], place: str) -> None:
 # --- Run logs ---
 
 
+def count_names(job: str) -> tuple[str, ...]:
+    return DISCOVERY_COUNTS if job == DISCOVERY_TEST else COUNTS
+
+
 def log_name(job: str, started: datetime) -> str:
     return f"{started:%Y-%m-%dT%H%M%SZ}-{job}.json"
 
@@ -270,6 +312,8 @@ def check_log(text: str, job: str) -> None:
     _require(log["job"] == job, "job is not the expected one")
     for name, value in log.items():
         _require(_LOG_TESTS.get(name, _is_count)(value), f"{name} is not valid")
+    if job in SEARCH_JOBS:
+        _require(log["counts"].keys() == {*count_names(job)}, "counts is not valid")
 
 
 def _is_count(value: Any) -> bool:
@@ -314,11 +358,7 @@ _LOG_TESTS: dict[str, Callable[[Any], bool]] = {
     "exit_code": lambda value: type(value) is int and value in (0, 1),
     "errors": _is_list(_is_safe),
     "warnings": _is_list(_is_safe),
-    "counts": lambda value: (
-        isinstance(value, dict)
-        and value.keys() == set(COUNTS)
-        and all(map(_is_count, value.values()))
-    ),
+    "counts": lambda value: isinstance(value, dict) and all(map(_is_count, value.values())),
     "reasons": lambda value: (
         isinstance(value, dict)
         and all(map(_is_safe, value))
@@ -330,6 +370,12 @@ _LOG_TESTS: dict[str, Callable[[Any], bool]] = {
     "rejections": _is_list(_is_rejection),
     "mode": lambda value: value in ("weeks", "seeds"),
     "edgar_days_done": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
+    # Each of these is empty if the test stopped before it was known.
+    "plan": lambda value: value in ("", *PLANS),
+    "window_start": lambda value: value == "" or (isinstance(value, str) and _is_date(value)),
+    "window_end": lambda value: value == "" or (isinstance(value, str) and _is_date(value)),
+    "control": lambda value: value in ("", *CONTROLS),
+    "control_reason": lambda value: value == "" or _is_safe(value),
     "weeks_searched": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
     "weeks_done": _is_list(lambda item: isinstance(item, str) and _is_date(item)),
 }

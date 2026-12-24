@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from src import backfill
+from src import backfill, public_files
 
 WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
-CALLS_CLAUDE = ("pipeline.yml", "backfill.yml")
+TEST = "discovery-test.yml"
+CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)
 # The cron lines, all in New York time. commit.yml runs only when another workflow calls it.
 SCHEDULES = {
     "pipeline.yml": ["17 7 * * *", "17 19 * * *"],
@@ -20,11 +21,12 @@ SCHEDULES = {
     "cleanup.yml": ["37 14 * * 0"],
     "backfill.yml": [],
     "commit.yml": [],
+    TEST: [],
 }
 
 
 def test_the_expected_workflows_exist() -> None:
-    assert set(WORKFLOWS) == {*CALLERS, "commit.yml"}
+    assert set(WORKFLOWS) == {*CALLERS, "commit.yml", TEST}
 
 
 @pytest.mark.parametrize("name", WORKFLOWS)
@@ -95,7 +97,7 @@ def test_a_scheduled_pipeline_run_is_a_real_run() -> None:
 
 
 def test_only_the_commit_job_keeps_git_credentials() -> None:
-    for name in CALLERS:
+    for name in (*CALLERS, TEST):
         text = WORKFLOWS[name]
         assert text.count("actions/checkout@") == text.count("persist-credentials: false") == 1
     commit = WORKFLOWS["commit.yml"]
@@ -106,7 +108,7 @@ def test_only_the_commit_job_keeps_git_credentials() -> None:
 def test_permissions() -> None:
     for name, text in WORKFLOWS.items():
         assert text.count("id-token: write") == (name in CALLS_CLAUDE)
-        assert text.count("contents: write") == 1
+        assert text.count("contents: write") == (name != TEST)
     for name in CALLERS:
         run_job, commit_job = WORKFLOWS[name].split("\n  commit:\n")
         assert "contents: write" not in run_job
@@ -115,13 +117,37 @@ def test_permissions() -> None:
 
 
 def test_secrets_are_passed_only_to_the_step_that_runs_the_job() -> None:
-    for name in CALLERS:
+    for name in (*CALLERS, TEST):
         job = name.removesuffix(".yml")
         steps = WORKFLOWS[name].split("\n      - ")
         using = [step for step in steps if "secrets." in step]
         assert len(using) == 1
         assert f"run: python -m src.run {job}" in using[0]
         assert ("secrets.ANTHROPIC_" in using[0]) == (name in CALLS_CLAUDE)
+
+
+def test_the_discovery_test_only_reads() -> None:
+    text = WORKFLOWS[TEST]
+    triggers = text.split("\non:\n")[1].split("\npermissions:\n")[0]
+    assert re.findall(r"^ {2}(\w+):", triggers, re.MULTILINE) == ["workflow_dispatch"]
+    assert re.findall(r"^ {6}(\w+):", triggers, re.MULTILINE) == ["start", "end", "plan"]
+    assert re.findall(r"^ {10}- (\w+)", triggers, re.MULTILINE) == [*public_files.PLANS]
+    assert "        default: ai_and_tech\n" in triggers
+    # One job, on main only, and it alone gets the sign-in.
+    before, job = text.split("\njobs:\n")
+    assert re.findall(r"^ {2}([\w-]+):", job, re.MULTILINE) == ["discovery-test"]
+    assert "    if: github.ref == 'refs/heads/main'\n" in job
+    assert "id-token" not in before and "id-token: write" in job
+    for word in ("AIRTABLE", "artifact@", "commit.yml", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        assert word not in text
+    # Inputs reach the shell only through env, and "--" stops one from being read as an option.
+    assert re.findall(r"(\w+): \$\{\{ inputs\.(\w+) \}\}", text) == [
+        ("START", "start"),
+        ("END", "end"),
+        ("PLAN", "plan"),
+    ]
+    assert text.count("inputs.") == 3
+    assert 'run: python -m src.run discovery-test --plan "$PLAN" -- "$START" "$END"\n' in text
 
 
 # --- The commit script ---
