@@ -4,8 +4,7 @@ name: Cleanup
 on:
   workflow_dispatch:
   schedule:
-    - cron: "37 14 * * 0"
-      timezone: "America/New_York"
+    - cron: "37 19 * * 0"
 
 permissions:
   contents: read

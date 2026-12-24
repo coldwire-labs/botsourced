@@ -31,12 +31,12 @@ SEEDS = "seeds"
 MODES = (WEEKS, SEEDS)
 
 NEW_YORK = ZoneInfo("America/New_York")
-# The schedules in .github/workflows, as (job, hour, minute, weekday). A test compares them.
+# The schedules in .github/workflows, as (job, hour, minute, weekday) in UTC. A test compares them.
 SCHEDULE: tuple[tuple[str, int, int, int | None], ...] = (
-    (PIPELINE, 7, 17, None),
-    (PIPELINE, 19, 17, None),
-    (EXPORT, 12, 23, None),
-    (CLEANUP, 14, 37, 6),  # Sunday, as Python counts.
+    (PIPELINE, 12, 17, None),
+    (PIPELINE, 0, 17, None),
+    (EXPORT, 17, 23, None),
+    (CLEANUP, 19, 37, 6),  # Sunday, as Python counts.
 )
 CAPS = {
     PIPELINE: config.AIRTABLE_MAX_REQUESTS_PIPELINE,
@@ -129,11 +129,10 @@ def dollars_left(history: History) -> Decimal:
 def scheduled_calls_left(now: datetime) -> int:
     """Return the most Airtable calls that this month's remaining scheduled runs can make."""
     calls = 0
-    day = now.astimezone(NEW_YORK).date() - timedelta(days=1)
+    day = now.astimezone(UTC).date() - timedelta(days=1)
     while day <= now.date() + timedelta(days=31):
         for job, hour, minute, weekday in SCHEDULE:
-            local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=NEW_YORK)
-            due = local.astimezone(UTC)
+            due = datetime(day.year, day.month, day.day, hour, minute, tzinfo=UTC)
             is_this_month = (due.year, due.month) == (now.year, now.month)
             if is_this_month and due > now - LATE and weekday in (None, day.weekday()):
                 calls += CAPS[job]
