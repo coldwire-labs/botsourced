@@ -26,7 +26,8 @@ jobs:
   pipeline:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Reading a busy day of SEC filings takes 10 minutes, and a run may have a week to catch up on.
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write # Claude sign-in with Workload Identity Federation.

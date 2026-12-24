@@ -24,7 +24,7 @@ from src import config, match
 TODAY = date(2026, 12, 22)
 # Announced on December 1, and in effect two months later.
 EVENT = match.LayoffEvent("Acme Rockets Inc", date(2026, 12, 1), date(2027, 1, 30))
-URL = "https://www.example.com/news/people-first"
+URL = "https://www.acmerockets.com/news/people-first"
 QUOTE = "Our people are the heart of everything we build."
 ANSWER = {
     "found": True,
@@ -113,15 +113,14 @@ def no_refresh() -> None:
     raise AssertionError("the identity token was refreshed")
 
 
-def run(client: FakeClient, count: int = 1, refresh: Any = no_refresh) -> match.MatchResult:
-    events = [replace(EVENT, company=f"Acme {n}") for n in range(count)]
-    return match.Matcher(client, refresh, TODAY).match(events)
+def find(client: FakeClient, event: match.LayoffEvent = EVENT) -> match.Statement | None:
+    return match.Matcher(client, no_refresh, TODAY).find_statement(event)
 
 
 def reject_reason(*args: Any, **kwargs: Any) -> str:
-    result = run(FakeClient(reply(*args, **kwargs)))
-    assert not result.statements and not result.not_found and not result.failures
-    return result.rejections[0].reason
+    with pytest.raises(match.InvalidAnswerError) as error:
+        find(FakeClient(reply(*args, **kwargs)))
+    return str(error.value)
 
 
 def status_error(kind: type[anthropic.APIStatusError], status: int, text: str = "no") -> Exception:
@@ -138,34 +137,31 @@ def timeout_error() -> Exception:
 
 def test_valid_answer_becomes_a_statement() -> None:
     event = replace(EVENT, layoff_date_is_filing_date=True)
-    result = match.Matcher(FakeClient(reply()), no_refresh, TODAY).match([event])
-    assert result.statements == [
-        match.Statement(event, QUOTE, URL, date(2026, 6, 15), "Jane Example, CEO", 0.8)
-    ]
-    assert result.statements[0].event.layoff_date_is_filing_date
-    assert (result.searches, result.input_tokens, result.output_tokens) == (3, 68_000, 3_000)
+    matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY)
+    assert matcher.find_statement(event) == match.Statement(
+        event, QUOTE, URL, date(2026, 6, 15), "Jane Example, CEO", 0.8
+    )
+    used = match.Usage(3, 68_000, 3_000, Decimal("0.0383"))
+    assert (matcher.used, matcher.spent) == (used, used.dollars)
 
 
-def test_nothing_found_is_not_a_rejection() -> None:
-    result = run(FakeClient(reply(NOTHING)))
-    assert len(result.not_found) == 1
-    assert not result.rejections and not result.failures
+def test_nothing_found_is_not_an_error() -> None:
+    assert find(FakeClient(reply(NOTHING))) is None
 
 
 def test_answer_is_the_last_text_block() -> None:
     blocks = [text_block("I will search."), search_block(URL)]
-    assert run(FakeClient(reply(blocks=blocks))).statements
+    assert find(FakeClient(reply(blocks=blocks)))
 
 
 def test_failed_search_is_a_failure_not_an_absence() -> None:
-    result = run(FakeClient(reply(NOTHING, [search_error("unavailable")], searches=0)))
-    assert result.failures[0].reason == "web search failed: unavailable"
-    assert not result.not_found
+    with pytest.raises(match.SearchFailedError, match="web search failed: unavailable"):
+        find(FakeClient(reply(NOTHING, [search_error("unavailable")], searches=0)))
 
 
 def test_using_every_search_is_not_a_failure() -> None:
     blocks = [search_block(URL), search_error("max_uses_exceeded")]
-    assert run(FakeClient(reply(NOTHING, blocks))).not_found
+    assert find(FakeClient(reply(NOTHING, blocks))) is None
 
 
 # Request
@@ -173,15 +169,15 @@ def test_using_every_search_is_not_a_failure() -> None:
 
 def test_request_has_the_caps_and_only_web_search() -> None:
     client = FakeClient(reply())
-    run(client)
+    find(client)
     request = client.requests[0]
     assert request["model"] == "claude-haiku-5-5"
     assert request["output_config"]["format"]["schema"]["additionalProperties"] is False
     (tool,) = request["tools"]
     assert tool["type"] == "web_search_20260318"
-    assert tool["max_uses"] == 3
+    assert tool["max_uses"] == 2
     assert tool["allowed_callers"] == ["direct"]
-    assert tool["blocked_domains"] == list(config.MATCH_BLOCKED_DOMAINS)
+    assert tool["blocked_domains"] == [*config.MATCH_BLOCKED_DOMAINS, "techcrunch.com"]
 
 
 def test_company_name_is_sent_only_as_json_data() -> None:
@@ -232,7 +228,7 @@ def test_malformed_answers_are_rejected(answer: Any, reason: str) -> None:
         ("speaker", None, "speaker is empty"),
         ("speaker", "x" * 201, "speaker is too long"),
         ("url", None, "URL is missing"),
-        ("url", "http://www.example.com/news/people-first", "URL is http"),
+        ("url", "http://www.acmerockets.com/news/people-first", "URL is http"),
         ("url", "javascript:alert(1)", "URL is not https"),
         ("url", "https://127.0.0.1/", "URL host is not a public"),
         ("url", "https://www.example.com/invented", "URL is not one that the search returned"),
@@ -259,8 +255,8 @@ def test_invalid_fields_are_rejected(field: str, value: Any, reason: str) -> Non
     ],
 )
 def test_one_last_comma_or_semicolon_is_removed(quote: str, kept: str) -> None:
-    (found,) = run(FakeClient(reply(ANSWER | {"quote": quote}))).statements
-    assert found.quote == kept
+    found = find(FakeClient(reply(ANSWER | {"quote": quote})))
+    assert found and found.quote == kept
 
 
 @pytest.mark.parametrize("quote", [",", "People come first ,", "People come first, "])
@@ -282,19 +278,32 @@ def test_the_prompt_defines_a_statement_and_its_exclusions() -> None:
 
 def test_limits_are_inclusive() -> None:
     answer = ANSWER | {"quote": " ".join(["people"] * 14), "statement_date": "2025-12-01"}
-    assert run(FakeClient(reply(answer))).statements
+    assert find(FakeClient(reply(answer)))
 
 
 def test_future_statement_is_rejected_when_the_layoff_is_also_in_the_future() -> None:
     event = match.LayoffEvent("Acme", date(2027, 2, 1), date(2027, 2, 1))
     client = FakeClient(reply(ANSWER | {"statement_date": "2027-01-15"}))
-    result = match.Matcher(client, no_refresh, TODAY).match([event])
-    assert result.rejections[0].reason == "statement date is in the future"
+    with pytest.raises(match.InvalidAnswerError, match="statement date is in the future"):
+        find(client, event)
 
 
 def test_social_media_is_rejected_even_if_search_returned_it() -> None:
     url = "https://www.linkedin.com/posts/1"
     assert reject_reason(ANSWER | {"url": url}, [search_block(url)]) == "URL is social media"
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("https://techcrunch.com/a", "URL is on a site that this project never reads"),
+        ("https://www.example.com/a", "site is not the company's own or a listed outlet"),
+    ],
+)
+def test_only_the_company_and_listed_outlets_may_support_a_statement(url: str, reason: str) -> None:
+    assert reject_reason(ANSWER | {"url": url}, [search_block(url)]) == reason
+    news = "https://www.reuters.com/a"
+    assert find(FakeClient(reply(ANSWER | {"url": news}, [search_block(news)])))
 
 
 def test_answer_without_a_search_is_rejected() -> None:
@@ -330,74 +339,28 @@ def test_cached_tokens_count_as_input() -> None:
     assert match.count_input(usage) == 110_000
 
 
-def test_the_backfill_gives_its_own_caps() -> None:
-    events = [replace(EVENT, company=f"Acme {n}") for n in range(12)]
-    cheap = reply(searches=2, input_tokens=40_000, output_tokens=2_000)
-    caps = {"max_dollars": Decimal("0.50"), "max_companies": 10}
-    result = match.Matcher(FakeClient(cheap), no_refresh, TODAY, **caps).match(events)
-    assert len(result.statements) == 10
-    assert result.not_searched[0].reason == "reached 10 companies"
-    caps = {"max_dollars": Decimal("0.10"), "max_companies": 10}
-    result = match.Matcher(FakeClient(cheap), no_refresh, TODAY, **caps).match(events)
-    assert len(result.statements) == 2
-    assert result.not_searched[0].reason == "could pass $0.10 for the run"
+def test_another_model_has_its_own_prices() -> None:
+    usage = reply(searches=0, input_tokens=7_000, output_tokens=1_000).usage
+    assert match.cost(usage, config.SECOND_CHECK_PRICES) == Decimal("0.024")
 
 
-def test_run_stops_at_four_companies() -> None:
-    # Cheap enough, at $0.025 each, that the count is reached before the ceiling.
-    client = FakeClient(reply(searches=2, input_tokens=40_000, output_tokens=2_000))
-    result = run(client, 6)
-    assert len(client.requests) == len(result.statements) == 4
-    assert [p.reason for p in result.not_searched] == ["reached 4 companies"] * 2
-    assert result.dollars == Decimal("0.1")
-
-
-def test_run_stops_before_it_could_pass_the_ceiling() -> None:
-    # Each costs $0.07. After two, $0.14 plus the $0.07 reserve would pass $0.20.
-    client = FakeClient(reply(input_tokens=20_000, output_tokens=76_000))
-    result = run(client, 4)
-    assert result.dollars == Decimal("0.14")
-    assert len(client.requests) == 2
-    assert result.not_searched[0].reason == "could pass $0.20 for the run"
-
-
-def test_one_oversized_request_ends_the_run() -> None:
-    client = FakeClient(reply(input_tokens=900_000))
-    assert len(run(client, 4).not_searched) == 3
-    assert len(client.requests) == 1
-
-
-def test_four_companies_fit_when_each_uses_every_search() -> None:
-    result = run(FakeClient(reply()), 4)
-    assert len(result.statements) == 4
-    assert result.dollars == Decimal("0.1532")
-
-
-def test_three_companies_fit_after_a_discovery_search() -> None:
-    """Discovery costs about $0.049. A company with 3 searches costs $0.0383."""
-    discovery, company = Decimal("0.049"), Decimal("0.0383")
-    assert not match._cap_reached(2, discovery + 2 * company)
-    assert match._cap_reached(3, discovery + 3 * company)
-
-
-def test_ceiling_is_allowed_exactly() -> None:
-    assert not match._cap_reached(1, Decimal("0.13"))
-    assert match._cap_reached(1, Decimal("0.1301"))
+def test_room_is_what_the_cap_leaves() -> None:
+    matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY)
+    matcher.spent = Decimal("0.11")
+    assert matcher.has_room(Decimal("0.07")) and not matcher.has_room(Decimal("0.0701"))
+    matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY, Decimal("0.50"))
+    assert matcher.has_room(Decimal("0.50")) and not matcher.has_room(Decimal("0.51"))
 
 
 @pytest.mark.parametrize(
     "error", [timeout_error(), status_error(anthropic.InternalServerError, 500)]
 )
-def test_unknown_cost_counts_the_full_reserve(error: Exception) -> None:
-    client = FakeClient(error)
-    result = run(client, 4)
-    assert result.dollars == Decimal("0.14")
-    assert (len(client.requests), len(result.failures), len(result.not_searched)) == (2, 2, 2)
-
-
-def test_run_carries_on_after_a_timeout() -> None:
-    result = run(FakeClient(timeout_error(), reply()), 2)
-    assert (len(result.failures), len(result.statements)) == (1, 1)
+def test_a_request_with_an_unknown_cost_counts_a_fixed_amount(error: Exception) -> None:
+    matcher = match.Matcher(FakeClient(error), no_refresh, TODAY)
+    with pytest.raises(match.RequestFailedError) as failure:
+        matcher.find_statement(EVENT)
+    assert not failure.value.is_final
+    assert matcher.spent == matcher.used.dollars == config.MATCH_REQUEST_DOLLARS
 
 
 @pytest.mark.parametrize(
@@ -408,13 +371,12 @@ def test_run_carries_on_after_a_timeout() -> None:
         status_error(anthropic.PermissionDeniedError, 403),
     ],
 )
-def test_refused_request_stops_the_run_and_keeps_earlier_results(error: Exception) -> None:
-    client = FakeClient(reply(), error)
-    result = run(client, 4)
-    assert len(client.requests) == 2
-    assert (len(result.statements), len(result.failures), len(result.not_searched)) == (1, 1, 2)
-    assert str(error) in result.failures[0].reason
-    assert result.dollars == Decimal("0.0383")
+def test_a_refused_request_is_final_and_costs_nothing(error: Exception) -> None:
+    matcher = match.Matcher(FakeClient(error), no_refresh, TODAY)
+    with pytest.raises(match.RequestFailedError) as failure:
+        matcher.find_statement(EVENT)
+    assert failure.value.is_final and str(error) in str(failure.value)
+    assert matcher.spent == 0
 
 
 # Signing in
@@ -447,18 +409,28 @@ def test_real_client_has_no_key_and_no_retries(monkeypatch: pytest.MonkeyPatch) 
 def test_sign_in_failure_refreshes_the_token_and_retries(error: Exception) -> None:
     refreshes: list[int] = []
     client = FakeClient(error, reply())
-    result = run(client, refresh=lambda: refreshes.append(1))
-    assert result.statements and not result.failures
+    matcher = match.Matcher(client, lambda: refreshes.append(1), TODAY)
+    assert matcher.find_statement(EVENT)
     assert (len(client.requests), len(refreshes)) == (2, 1)
+
+
+def test_a_long_run_can_sign_in_again_when_a_token_expires() -> None:
+    refreshes: list[int] = []
+    expired = status_error(anthropic.AuthenticationError, 401)
+    client = FakeClient(expired, reply(), reply(), expired, reply())
+    matcher = match.Matcher(client, lambda: refreshes.append(1), TODAY)
+    assert all(matcher.find_statement(EVENT) for _ in range(3))
+    assert len(refreshes) == 2
 
 
 def test_second_sign_in_failure_stops_the_run_without_detail() -> None:
     refreshes: list[int] = []
     client = FakeClient(status_error(anthropic.AuthenticationError, 401, "private detail"))
-    result = run(client, 3, lambda: refreshes.append(1))
-    assert (len(client.requests), len(refreshes), len(result.not_searched)) == (2, 1, 2)
-    assert result.failures[0].reason == "AuthenticationError (HTTP 401)"
-    assert result.dollars == 0
+    matcher = match.Matcher(client, lambda: refreshes.append(1), TODAY)
+    with pytest.raises(match.RequestFailedError) as failure:
+        matcher.find_statement(EVENT)
+    assert (len(client.requests), len(refreshes), matcher.spent) == (2, 1, 0)
+    assert failure.value.is_final and str(failure.value) == "AuthenticationError (HTTP 401)"
 
 
 def actions_environment(path: Path) -> dict[str, str]:
@@ -508,19 +480,14 @@ def test_token_refresh_needs_github_actions_and_https(tmp_path: Path) -> None:
 
 def test_caps_have_the_approved_values() -> None:
     """Changing a cap changes what the project can spend, so it needs approval first."""
-    assert config.MATCH_MAX_SEARCHES_PER_COMPANY == 3
+    assert config.EVIDENCE_MAX_SEARCHES == 2
+    assert config.MATCH_MAX_SEARCHES_PER_COMPANY == 2
     assert config.MATCH_MAX_COMPANIES_PER_RUN == 4
-    assert config.MATCH_MAX_DOLLARS_PER_RUN == Decimal("0.20")
+    assert config.MATCH_MAX_DOLLARS_PER_RUN == Decimal("0.18")
     assert config.MATCH_RESERVE_DOLLARS == Decimal("0.07")
+    assert config.STATEMENT_RESERVE_DOLLARS == Decimal("0.05")
+    assert config.MATCH_REQUEST_DOLLARS == Decimal("0.035")
     assert config.DISCOVERY_MAX_SEARCHES == 4
-
-
-def test_the_ceiling_counts_what_was_spent_before() -> None:
-    matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY)
-    matcher.spent = Decimal("0.13")
-    result = matcher.match([EVENT, EVENT])
-    assert (len(result.statements), len(result.not_searched)) == (1, 1)
-    assert matcher.spent == Decimal("0.1683")
 
 
 def test_real_sdk_signs_in_with_federation_and_recovers_from_a_used_token(
@@ -548,9 +515,8 @@ def test_real_sdk_signs_in_with_federation_and_recovers_from_a_used_token(
 
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", handle)
     matcher = match.Matcher(refresh_token=lambda: path.write_text("new.identity.token"))
-    result = matcher.match([EVENT])
-    assert result.statements and not result.failures
+    assert matcher.find_statement(EVENT)
     (request,) = sent
     assert request.headers["authorization"] == "Bearer short-lived"
     assert "x-api-key" not in request.headers
-    assert json.loads(request.content)["tools"][0]["max_uses"] == 3
+    assert json.loads(request.content)["tools"][0]["max_uses"] == 2

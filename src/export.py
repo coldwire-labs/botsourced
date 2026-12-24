@@ -25,6 +25,7 @@ from src import config
 from src.airtable import (
     CANDIDATE_ID,
     REPO,
+    STATEMENT_FIELDS,
     AirtableClient,
     AirtableError,
     ApprovedRecord,
@@ -32,6 +33,7 @@ from src.airtable import (
     InvalidRecordError,
     Rejection,
     ReviewedResult,
+    SourcedQuote,
     candidate_id,
     check_entry,
     read_credentials,
@@ -42,19 +44,23 @@ ENTRIES_PATH = REPO / config.ENTRIES_CSV
 
 COLUMNS = (
     config.FIELD_COMPANY,
-    config.FIELD_QUOTE,
-    config.FIELD_SPEAKER,
-    config.FIELD_STATEMENT_DATE,
-    config.FIELD_STATEMENT_URL,
+    config.FIELD_SCOPE,
     config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
     config.FIELD_WORKFORCE,
-    config.FIELD_GAP,
     config.FIELD_LAYOFF_URL,
     config.FIELD_LAYOFF_SOURCE,
-    config.FIELD_AI_CONFIRMED,
+    config.FIELD_AI_LINK,
+    config.FIELD_AI_QUOTE,
+    config.FIELD_AI_SPEAKER,
+    config.FIELD_AI_DATE,
     config.FIELD_AI_URL,
+    config.FIELD_QUOTE,
+    config.FIELD_SPEAKER,
+    config.FIELD_STATEMENT_DATE,
+    config.FIELD_STATEMENT_URL,
+    config.FIELD_GAP,
     config.FIELD_CANDIDATE_ID,
 )
 
@@ -65,7 +71,6 @@ FORMULA_START = re.compile("'*[=+\\-@\t\r\uff1d\uff0b\uff0d\uff20]")
 WHOLE_NUMBER = re.compile(r"[0-9]{1,7}")
 PERCENT = re.compile(r"[0-9]{1,3}\.[0-9]")
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-BOOLEANS = {"true": True, "false": False}
 
 
 class ExportError(Exception):
@@ -111,21 +116,23 @@ def to_cells(record: ApprovedRecord) -> list[str]:
     fraction = entry.workforce_fraction
     return [
         entry.company,
-        entry.quote,
-        entry.speaker,
-        entry.statement_date.isoformat(),
-        entry.statement_url,
+        entry.scope,
         entry.layoff_announced.isoformat(),
         entry.layoff_date.isoformat(),
         "" if entry.employees_cut is None else str(entry.employees_cut),
         "" if fraction is None else format_percent(fraction),
-        str(record.gap_weeks),
         entry.layoff_url,
         entry.layoff_source,
-        "true" if entry.confirmed_ai_related else "false",
-        entry.ai_statement_url or "",
+        entry.ai_link,
+        *_said_cells(entry.ai),
+        *(_said_cells(entry.statement) if entry.statement else [""] * 4),
+        "" if record.gap_weeks is None else str(record.gap_weeks),
         record.candidate_id,
     ]
+
+
+def _said_cells(said: SourcedQuote) -> list[str]:
+    return [said.quote, said.speaker, said.day.isoformat(), said.url]
 
 
 def format_line(cells: Iterable[str]) -> str:
@@ -155,27 +162,29 @@ def parse_line(line: str, today: date) -> ApprovedRecord:
         raise InvalidRecordError(f"{config.FIELD_EMPLOYEES} is not a whole number")
     if percent and not PERCENT.fullmatch(percent):
         raise InvalidRecordError(f"{config.FIELD_WORKFORCE} is not a number with one decimal")
-    if row[config.FIELD_AI_CONFIRMED] not in BOOLEANS:
-        raise InvalidRecordError(f"{config.FIELD_AI_CONFIRMED} is not true or false")
     if not CANDIDATE_ID.fullmatch(row[config.FIELD_CANDIDATE_ID]):
         raise InvalidRecordError(f"{config.FIELD_CANDIDATE_ID} is missing or malformed")
     entry = Entry(
         company=row[config.FIELD_COMPANY],
-        quote=row[config.FIELD_QUOTE],
-        speaker=row[config.FIELD_SPEAKER],
-        statement_date=_parse_date(row, config.FIELD_STATEMENT_DATE),
-        statement_url=row[config.FIELD_STATEMENT_URL],
+        scope=row[config.FIELD_SCOPE],
         layoff_announced=_parse_date(row, config.FIELD_LAYOFF_ANNOUNCED),
         layoff_date=_parse_date(row, config.FIELD_LAYOFF_DATE),
         layoff_url=row[config.FIELD_LAYOFF_URL],
         layoff_source=row[config.FIELD_LAYOFF_SOURCE],
+        ai_link=row[config.FIELD_AI_LINK],
+        ai=SourcedQuote(
+            row[config.FIELD_AI_QUOTE],
+            row[config.FIELD_AI_SPEAKER],
+            _parse_date(row, config.FIELD_AI_DATE),
+            row[config.FIELD_AI_URL],
+        ),
         employees_cut=int(employees) if employees else None,
         workforce_fraction=float(Decimal(percent) / 100) if percent else None,
-        confirmed_ai_related=BOOLEANS[row[config.FIELD_AI_CONFIRMED]],
-        ai_statement_url=row[config.FIELD_AI_URL] or None,
+        statement=_parse_statement(row),
     )
     check_entry(entry, today)
-    gap = (entry.layoff_announced - entry.statement_date).days // 7
+    said = entry.statement
+    gap = (entry.layoff_announced - said.day).days // 7 if said else None
     record = ApprovedRecord(entry, row[config.FIELD_CANDIDATE_ID], gap)
     # Catches a wrong gap, a missing apostrophe and any other difference in format.
     for name, cell, expected in zip(COLUMNS, cells, to_cells(record), strict=True):
@@ -184,6 +193,18 @@ def parse_line(line: str, today: date) -> ApprovedRecord:
     if format_line(cells) != line:
         raise InvalidRecordError("quotes or apostrophes are not what the export would write")
     return record
+
+
+def _parse_statement(row: dict[str, str]) -> SourcedQuote | None:
+    """Return the people-first statement. Its four cells are all filled in or all empty."""
+    if not any(row[name] for name in STATEMENT_FIELDS):
+        return None
+    return SourcedQuote(
+        row[config.FIELD_QUOTE],
+        row[config.FIELD_SPEAKER],
+        _parse_date(row, config.FIELD_STATEMENT_DATE),
+        row[config.FIELD_STATEMENT_URL],
+    )
 
 
 def _parse_date(row: dict[str, str], name: str) -> date:

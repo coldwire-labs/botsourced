@@ -33,7 +33,14 @@ from urllib.parse import urlencode
 from src import config
 from src.collect_edgar import NoRedirects, clean_line
 from src.common import name_words, on_domain, parse_url
-from src.match import MAX_NAME_LENGTH, MAX_SPEAKER_LENGTH, check_date, check_quote, check_text
+from src.match import (
+    MAX_NAME_LENGTH,
+    MAX_SPEAKER_LENGTH,
+    check_date,
+    check_evidence_date,
+    check_quote,
+    check_text,
+)
 
 PENDING = "Pending"
 APPROVED = "Approved"
@@ -57,21 +64,33 @@ ERROR_TYPE = re.compile(r"[A-Z][A-Z_]{0,79}")
 # What the export needs. Reviewer Notes and Confidence are internal, so they are not read.
 EXPORT_FIELDS = (
     config.FIELD_COMPANY,
-    config.FIELD_QUOTE,
-    config.FIELD_SPEAKER,
-    config.FIELD_STATEMENT_DATE,
-    config.FIELD_STATEMENT_URL,
+    config.FIELD_SCOPE,
     config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
     config.FIELD_WORKFORCE,
     config.FIELD_LAYOFF_URL,
     config.FIELD_LAYOFF_SOURCE,
-    config.FIELD_AI_CONFIRMED,
+    config.FIELD_AI_LINK,
+    config.FIELD_AI_QUOTE,
+    config.FIELD_AI_SPEAKER,
+    config.FIELD_AI_DATE,
     config.FIELD_AI_URL,
+    config.FIELD_QUOTE,
+    config.FIELD_SPEAKER,
+    config.FIELD_STATEMENT_DATE,
+    config.FIELD_STATEMENT_URL,
     config.FIELD_STATUS,
     config.FIELD_CANDIDATE_ID,
     config.FIELD_GAP,
+)
+
+
+STATEMENT_FIELDS = (
+    config.FIELD_QUOTE,
+    config.FIELD_SPEAKER,
+    config.FIELD_STATEMENT_DATE,
+    config.FIELD_STATEMENT_URL,
 )
 
 
@@ -107,23 +126,34 @@ class Credentials:
 
 
 @dataclass(frozen=True)
-class Entry:
-    """The public facts of one entry: a statement and the layoff that followed it."""
+class SourcedQuote:
+    """Something a company or a named executive said, and where."""
 
-    company: str
     quote: str
     speaker: str
-    statement_date: date
-    statement_url: str
+    day: date
+    url: str
+
+
+@dataclass(frozen=True)
+class Entry:
+    """The public facts of one entry: a layoff, and what the company said about AI."""
+
+    company: str
+    # Where the number applies: one of config.SCOPES.
+    scope: str
     layoff_announced: date
     layoff_date: date
     layoff_url: str
     layoff_source: str
+    # One of config.AI_LINKS.
+    ai_link: str
+    ai: SourcedQuote
     employees_cut: int | None = None
     # A fraction: 12.3% is 0.123.
     workforce_fraction: float | None = None
-    confirmed_ai_related: bool = False
-    ai_statement_url: str | None = None
+    # A people-first statement made before the layoff. Shown when there is one.
+    statement: SourcedQuote | None = None
 
 
 @dataclass(frozen=True)
@@ -140,8 +170,8 @@ class ApprovedRecord:
     entry: Entry
     candidate_id: str
     # From the statement to the layoff's announcement, in whole weeks. Computed here, and checked
-    # against Airtable's formula.
-    gap_weeks: int
+    # against Airtable's formula. None without a statement.
+    gap_weeks: int | None
 
 
 @dataclass(frozen=True)
@@ -495,20 +525,28 @@ def check_entry(entry: Entry, today: date) -> None:
     check_text(entry.company, "company", MAX_NAME_LENGTH)
     if not name_words(entry.company):
         raise InvalidRecordError("company has no name")
-    check_text(entry.speaker, "speaker", MAX_SPEAKER_LENGTH)
-    check_quote(entry.quote)
-    check_date(entry.statement_date.isoformat(), entry.layoff_announced, today)
     if entry.layoff_announced > today:
         raise InvalidRecordError(f"{config.FIELD_LAYOFF_ANNOUNCED} is in the future")
-    _check_source_url(entry.statement_url, "statement")
     _check_source_url(entry.layoff_url, "layoff")
-    if entry.layoff_source not in config.LAYOFF_SOURCES:
-        raise InvalidRecordError("layoff source is not one of the options")
+    for value, options, name in (
+        (entry.scope, config.SCOPES, "scope"),
+        (entry.layoff_source, config.LAYOFF_SOURCES, "layoff source"),
+        (entry.ai_link, config.AI_LINKS, "AI link"),
+    ):
+        if value not in options:
+            raise InvalidRecordError(f"{name} is not one of the options")
     _check_size(entry)
-    if entry.confirmed_ai_related and entry.ai_statement_url is None:
-        raise InvalidRecordError("confirmed as AI-related without an AI statement URL")
-    if entry.ai_statement_url is not None:
-        _check_source_url(entry.ai_statement_url, "AI statement")
+    _check_said(entry.ai, "AI statement")
+    check_evidence_date(entry.ai.day.isoformat(), entry.layoff_announced, today)
+    if entry.statement:
+        _check_said(entry.statement, "statement")
+        check_date(entry.statement.day.isoformat(), entry.layoff_announced, today)
+
+
+def _check_said(said: SourcedQuote, name: str) -> None:
+    check_text(said.speaker, f"{name} speaker", MAX_SPEAKER_LENGTH)
+    check_quote(said.quote)
+    _check_source_url(said.url, name)
 
 
 def _check_source_url(value: Any, name: str) -> None:
@@ -518,6 +556,8 @@ def _check_source_url(value: Any, name: str) -> None:
         raise InvalidRecordError(f"{name}: {error}") from error
     if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise InvalidRecordError(f"{name}: URL is social media")
+    if on_domain(host, config.NO_FETCH_DOMAINS):
+        raise InvalidRecordError(f"{name}: URL is on a site that this project never uses")
 
 
 def _check_size(entry: Entry) -> None:
@@ -547,21 +587,25 @@ def to_fields(candidate: Candidate, today: date) -> dict[str, Any]:
     notes = clean_notes(candidate.reviewer_notes)
     if len(notes) > MAX_NOTES_LENGTH:
         raise InvalidRecordError("reviewer notes are too long")
-    fraction = entry.workforce_fraction
+    fraction, said = entry.workforce_fraction, entry.statement
     fields = {
         config.FIELD_COMPANY: entry.company,
-        config.FIELD_QUOTE: entry.quote,
-        config.FIELD_SPEAKER: entry.speaker,
-        config.FIELD_STATEMENT_DATE: entry.statement_date.isoformat(),
-        config.FIELD_STATEMENT_URL: entry.statement_url,
+        config.FIELD_SCOPE: entry.scope,
         config.FIELD_LAYOFF_ANNOUNCED: entry.layoff_announced.isoformat(),
         config.FIELD_LAYOFF_DATE: entry.layoff_date.isoformat(),
         config.FIELD_EMPLOYEES: entry.employees_cut,
         config.FIELD_WORKFORCE: None if fraction is None else round(fraction, 3),
         config.FIELD_LAYOFF_URL: entry.layoff_url,
         config.FIELD_LAYOFF_SOURCE: entry.layoff_source,
-        config.FIELD_AI_CONFIRMED: entry.confirmed_ai_related or None,
-        config.FIELD_AI_URL: entry.ai_statement_url,
+        config.FIELD_AI_LINK: entry.ai_link,
+        config.FIELD_AI_QUOTE: entry.ai.quote,
+        config.FIELD_AI_SPEAKER: entry.ai.speaker,
+        config.FIELD_AI_DATE: entry.ai.day.isoformat(),
+        config.FIELD_AI_URL: entry.ai.url,
+        config.FIELD_QUOTE: said and said.quote,
+        config.FIELD_SPEAKER: said and said.speaker,
+        config.FIELD_STATEMENT_DATE: said and said.day.isoformat(),
+        config.FIELD_STATEMENT_URL: said and said.url,
         config.FIELD_STATUS: PENDING,
         config.FIELD_CANDIDATE_ID: candidate_id(entry.company, entry.layoff_date),
         config.FIELD_CONFIDENCE: None if confidence is None else round(confidence, 2),
@@ -577,26 +621,39 @@ def from_fields(fields: Mapping[str, Any], today: date) -> ApprovedRecord:
     identifier = fields.get(config.FIELD_CANDIDATE_ID)
     if not isinstance(identifier, str) or not CANDIDATE_ID.fullmatch(identifier):
         raise InvalidRecordError("Candidate ID is missing or malformed")
-    # Airtable leaves out a checkbox that isn't ticked.
-    if type(fields.get(config.FIELD_AI_CONFIRMED, False)) is not bool:
-        raise InvalidRecordError("Confirmed AI-Related is not true or false")
     entry = Entry(
         company=_text(fields, config.FIELD_COMPANY),
-        quote=_text(fields, config.FIELD_QUOTE),
-        speaker=_text(fields, config.FIELD_SPEAKER),
-        statement_date=_date(fields, config.FIELD_STATEMENT_DATE),
-        statement_url=_text(fields, config.FIELD_STATEMENT_URL),
+        scope=_text(fields, config.FIELD_SCOPE),
         layoff_announced=_date(fields, config.FIELD_LAYOFF_ANNOUNCED),
         layoff_date=_date(fields, config.FIELD_LAYOFF_DATE),
         layoff_url=_text(fields, config.FIELD_LAYOFF_URL),
         layoff_source=_text(fields, config.FIELD_LAYOFF_SOURCE),
+        ai_link=_text(fields, config.FIELD_AI_LINK),
+        ai=SourcedQuote(
+            _text(fields, config.FIELD_AI_QUOTE),
+            _text(fields, config.FIELD_AI_SPEAKER),
+            _date(fields, config.FIELD_AI_DATE),
+            _text(fields, config.FIELD_AI_URL),
+        ),
         employees_cut=fields.get(config.FIELD_EMPLOYEES),
         workforce_fraction=fields.get(config.FIELD_WORKFORCE),
-        confirmed_ai_related=bool(fields.get(config.FIELD_AI_CONFIRMED)),
-        ai_statement_url=fields.get(config.FIELD_AI_URL),
+        statement=_read_statement(fields),
     )
     check_entry(entry, today)
     return ApprovedRecord(entry, identifier, _check_gap(entry, fields.get(config.FIELD_GAP)))
+
+
+def _read_statement(fields: Mapping[str, Any]) -> SourcedQuote | None:
+    """Return the people-first statement. Its four fields are all filled in or all blank."""
+    # Airtable leaves out a blank field.
+    if not any(fields.get(name) for name in STATEMENT_FIELDS):
+        return None
+    return SourcedQuote(
+        _text(fields, config.FIELD_QUOTE),
+        _text(fields, config.FIELD_SPEAKER),
+        _date(fields, config.FIELD_STATEMENT_DATE),
+        _text(fields, config.FIELD_STATEMENT_URL),
+    )
 
 
 def _text(fields: Mapping[str, Any], name: str) -> str:
@@ -616,12 +673,16 @@ def _date(fields: Mapping[str, Any], name: str) -> date:
         raise InvalidRecordError(f"{name} does not exist") from None
 
 
-def _check_gap(entry: Entry, formula: Any) -> int:
+def _check_gap(entry: Entry, formula: Any) -> int | None:
     """Return the gap in whole weeks, if Airtable's formula agrees.
 
     Airtable returns whole weeks but doesn't document how it rounds, so either way is accepted.
     """
-    days = (entry.layoff_announced - entry.statement_date).days
+    if entry.statement is None:
+        if formula is not None:
+            raise InvalidRecordError(f"{config.FIELD_GAP} is not blank, but there is no statement")
+        return None
+    days = (entry.layoff_announced - entry.statement.day).days
     if type(formula) not in (int, float) or not abs(formula - days / 7) < 1:
         raise InvalidRecordError(f"{config.FIELD_GAP} is missing or disagrees with the dates")
     return days // 7
@@ -711,7 +772,7 @@ def read_seeds(client: AirtableClient) -> dict[str, dict[str, Any]]:
         config.FIELD_COMPANY,
         config.FIELD_LAYOFF_URL,
         config.FIELD_LAYOFF_ANNOUNCED,
-        config.FIELD_US_EMPLOYEES,
+        config.FIELD_EMPLOYEES,
         config.FIELD_RESULT,
     )
     # An empty row is one that nobody has filled in yet.

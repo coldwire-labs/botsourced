@@ -1,7 +1,8 @@
-"""Rules for the one-time backfill: which weeks are left, what may be spent, and hand-made seeds.
+"""Rules for the backfill: which weeks are left, what may be spent, and hand-made seeds.
 
 src/run.py runs the job. It has two modes: "weeks" searches one past week at a time for layoffs,
-and "seeds" reads layoffs that a maintainer listed in Airtable's Seeds table.
+and is paused (see config.py). "seeds" reads layoffs that a maintainer listed in Airtable's
+Seeds table.
 
 The run logs are the memory. Each backfill log lists the weeks it searched and what it spent, so
 the next run can go on from there. Nothing here names a company.
@@ -18,10 +19,10 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from src import config, discover, verify
+from src import config, discover, sites, verify
 from src.collect_edgar import clean_line
 from src.common import name_words, on_domain, parse_url
-from src.headcount import find_number, find_us_numbers
+from src.headcount import choose_scope, find_number, read_headcount
 from src.match import MAX_NAME_LENGTH, check_text
 from src.public_files import BACKFILL, CLEANUP, EXPORT, PIPELINE
 
@@ -46,7 +47,7 @@ CAPS = {
 LATE = timedelta(hours=3)
 
 # What the Seeds table can say in Result, besides a page problem.
-NO_US_FIGURE = "no US figure"
+NO_CLEAR_FIGURE = "no clear figure on the page. Fill in Employees Cut"
 SENT = "sent to review"
 
 
@@ -84,7 +85,7 @@ class Seed:
     company: str
     url: str
     announced_on: date
-    us_employees: int | None
+    employees: int | None
 
 
 # --- History and limits ---
@@ -116,14 +117,11 @@ def read_history(logs: Path, now: datetime) -> History:
     return History(total, month, calls, tries, frozenset(done))
 
 
-def dollars_left(history: History, now: datetime) -> Decimal:
+def dollars_left(history: History) -> Decimal:
     """Return what this run may spend, under the caps for a run, a month and the whole backfill."""
-    month_cap = config.BACKFILL_MONTH_DOLLARS.get(
-        f"{now:%Y-%m}", config.BACKFILL_MAX_DOLLARS_PER_MONTH
-    )
     return min(
         config.BACKFILL_MAX_DOLLARS_PER_RUN,
-        month_cap - history.month_dollars,
+        config.BACKFILL_MAX_DOLLARS_PER_MONTH - history.month_dollars,
         config.BACKFILL_MAX_DOLLARS - history.total_dollars,
     )
 
@@ -195,17 +193,19 @@ def parse_seed(fields: dict[str, Any], today: date) -> Seed:
         raise SeedError(f"Layoff {error}") from None
     if on_domain(host, config.MATCH_BLOCKED_DOMAINS):
         raise SeedError("Layoff URL is social media")
+    if not is_government(url) and sites.source_of(url, company) is None:
+        raise SeedError(f"Layoff URL: {sites.NOT_ALLOWED}")
     try:
         day = date.fromisoformat(fields.get(config.FIELD_LAYOFF_ANNOUNCED) or "")
     except (TypeError, ValueError):
         raise SeedError("Layoff Announced is missing or not a date") from None
     if day > today:
         raise SeedError("Layoff Announced is in the future")
-    employees = fields.get(config.FIELD_US_EMPLOYEES)
+    employees = fields.get(config.FIELD_EMPLOYEES)
     if employees is not None and (
         type(employees) is not int or not 1 <= employees <= discover.MAX_EMPLOYEES
     ):
-        raise SeedError("US Employees Cut is not a realistic whole number")
+        raise SeedError("Employees Cut is not a realistic whole number")
     return Seed(company, url, day, employees)
 
 
@@ -218,7 +218,10 @@ def is_government(url: str) -> bool:
 
 
 def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
-    """Return the layoff if the page has the company's name and a US number of job cuts."""
+    """Return the layoff if the page has the company's name and one clear size."""
+    allowed = sites.source_of(seed.url, seed.company)
+    if allowed is None:
+        raise SeedError(sites.NOT_ALLOWED)
     if not verify.same_domain(parse_url(seed.url)[1], parse_url(page.url)[1]):
         raise SeedError("page redirected to a different domain")
     if page.html is None:
@@ -227,34 +230,47 @@ def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
     text = f"{title}\n{body}"
     if not verify.has_company(seed.company, text):
         raise SeedError("company name is not on the page")
-    found = find_us_numbers(text)
-    if seed.us_employees is not None:
-        if seed.us_employees not in found:
-            on_page = find_number(text, seed.us_employees, False)
-            raise SeedError(NO_US_FIGURE if on_page else "US Employees Cut is not on the page")
-        employees = seed.us_employees
-    elif not found:
-        raise SeedError(NO_US_FIGURE)
+    size = read_headcount(text)
+    fraction = size.workforce_fraction if size else None
+    sentences = size.sentences if size else ()
+    is_exact = True
+    if seed.employees is None:
+        if size is None:
+            raise SeedError(NO_CLEAR_FIGURE)
+        employees = size.employees
     else:
-        exact = [number for number, (_, is_exact) in found.items() if is_exact]
-        if len(found) != 1 or len(exact) != 1:
-            raise SeedError("the US figure is not clear. Fill in US Employees Cut")
-        employees = exact[0]
-    if employees < config.MIN_EMPLOYEES:
-        raise SeedError("the US figure is under the size limit")
-    sentence, is_exact = found[employees]
-    source = discover.source_of(seed.url, seed.company)
-    notes = [discover.NEWS_CHECK] if source == discover.NEWS else []
-    if on_domain(parse_url(seed.url)[1], config.COMPANY_STATEMENT_DOMAINS):
-        notes.append("CHECK: confirm the company itself issued this release or filing.")
+        employees = seed.employees
+        found = find_number(text, employees, False)
+        if found is None:
+            raise SeedError("Employees Cut is not on the page")
+        sentence, is_exact = found
+        sentences = tuple(dict.fromkeys((sentence, *sentences)))
+    if (employees or 0) < config.MIN_EMPLOYEES and (fraction or 0) < config.MIN_WORKFORCE_FRACTION:
+        raise SeedError("the figure is under the size limit")
+    source, site_check = allowed
+    scope = choose_scope(text, sentences, employees)
+    notes = [site_check] if site_check else []
     notes.append("CHECK: Layoff Date is the date of the announcement, not the day jobs end.")
     if not verify.has_date(seed.announced_on, text, page.html):
         notes.append("CHECK: Layoff Announced was typed by hand. It was not found on the page.")
     if not is_exact:
         notes.append("CHECK: the page gives a range or an upper limit, not an exact number.")
-    notes += ["CHECK: confirm that Employees Cut is the US figure. The page says:", f'"{sentence}"']
+    notes += [
+        *discover.scope_notes(scope),
+        "If the jobs are all in other countries, set Scope to Outside US and add the country here.",
+        "CHECK: confirm the size of the layoff. The page says:",
+        *(f'"{sentence}"' for sentence in sentences),
+    ]
     return discover.Discovery(
-        seed.company, seed.announced_on, seed.url, source, employees, None, tuple(notes)
+        seed.company,
+        seed.announced_on,
+        seed.url,
+        source,
+        employees,
+        fraction,
+        tuple(notes),
+        scope,
+        text,
     )
 
 

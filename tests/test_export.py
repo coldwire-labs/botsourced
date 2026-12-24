@@ -27,16 +27,16 @@ from tests.test_airtable import (
 )
 
 HEADER = (
-    "Company,Statement Quote,Speaker,Statement Date,Statement URL,Layoff Announced,"
-    "Layoff Date,Employees Cut,"
-    "% of Workforce,Gap (weeks),Layoff URL,Layoff Source,Confirmed AI-Related,AI Statement URL,"
-    "Candidate ID"
+    "Company,Scope,Layoff Announced,Layoff Date,Employees Cut,% of Workforce,Layoff URL,"
+    "Layoff Source,AI Link,AI Quote,AI Speaker,AI Statement Date,AI Statement URL,"
+    "Statement Quote,Speaker,Statement Date,Statement URL,Gap (weeks),Candidate ID"
 )
 ACME_ID = airtable.candidate_id("Acme Rockets Inc", date(2026, 12, 1))
 ACME_LINE = (
-    "Acme Rockets Inc,People are at the heart of everything we do,"
-    '"Jo Example, CEO",2026-06-01,https://www.example.com/statement,2026-12-01,2026-12-10,120,,26,'
-    f"https://www.example.com/layoff,WARN notice,false,,{ACME_ID}"
+    "Acme Rockets Inc,US,2026-12-01,2026-12-10,120,,https://www.example.com/layoff,WARN notice,"
+    'AI cited,We will use AI agents for this work,"Sam Example, CFO",2026-12-02,'
+    "https://www.example.com/ai,People are at the heart of everything we do,"
+    f'"Jo Example, CEO",2026-06-01,https://www.example.com/statement,26,{ACME_ID}'
 )
 REAL_EXPORT = export.export
 
@@ -79,11 +79,11 @@ def test_the_committed_file_starts_with_the_header() -> None:
 def test_the_committed_rows_are_what_the_export_would_write() -> None:
     today = datetime.now(UTC).date()
     for record in export.read_entries(export.ENTRIES_PATH, today):
-        assert not record.entry.quote.endswith((",", ";"))
+        assert not record.entry.ai.quote.endswith((",", ";"))
 
 
 def test_the_old_format_stops_the_export(path: Path) -> None:
-    old = HEADER.replace("Layoff Announced,", "")
+    old = HEADER.replace("AI Link,", "Confirmed AI-Related,")
     path.write_text(f"{old}\n")
     with pytest.raises(export.ExportError, match="line 1: the header"):
         run(path, approved())
@@ -96,14 +96,15 @@ def test_exact_bytes(path: Path) -> None:
 
 
 def test_optional_values(path: Path) -> None:
-    ai_url = "https://www.example.com/ai"
-    changes = {"% of Workforce": 0.123, "Confirmed AI-Related": True, "AI Statement URL": ai_url}
-    fields = approved(**changes)
-    del fields["Employees Cut"]
+    fields = approved(**{"% of Workforce": 0.123, "Scope": "Worldwide"})
+    statement = ["Statement Quote", "Speaker", "Statement Date", "Statement URL", "Gap (weeks)"]
+    for name in ("Employees Cut", *statement):
+        del fields[name]
     run(path, fields)
     row = next(csv.DictReader(io.StringIO(path.read_text())))
     assert (row["Employees Cut"], row["% of Workforce"]) == ("", "12.3")
-    assert (row["Confirmed AI-Related"], row["AI Statement URL"]) == ("true", ai_url)
+    assert [row[name] for name in statement] == [""] * 5
+    assert (row["Scope"], row["AI Link"]) == ("Worldwide", "AI cited")
     assert run(path).row_count == 1  # The row it wrote is one it accepts.
 
 
@@ -149,7 +150,7 @@ def test_other_text_is_left_alone(text: str) -> None:
     assert export.neutralize(text) == export.restore(text) == text
 
 
-@pytest.mark.parametrize("name", ["Company", "Statement Quote", "Speaker"])
+@pytest.mark.parametrize("name", ["Company", "AI Quote", "Statement Quote", "Speaker"])
 def test_no_cell_in_the_file_can_start_a_formula(path: Path, name: str) -> None:
     run(path, approved(**{name: '=HYPERLINK("https://example.com")'}))
     row = next(csv.DictReader(io.StringIO(path.read_text())))
@@ -207,7 +208,7 @@ def test_edits_after_publishing_are_reported_and_not_applied(path: Path) -> None
     result = run(path, approved(**{"Employees Cut": 999, "Speaker": "Secret Name"}))
     assert path.read_bytes() == before
     assert len(result.warnings) == 1
-    assert ACME_ID in result.warnings[0] and "(Speaker, Employees Cut)" in result.warnings[0]
+    assert ACME_ID in result.warnings[0] and "(Employees Cut, Speaker)" in result.warnings[0]
     assert "999" not in result.warnings[0] and "Secret" not in result.warnings[0]
 
 
@@ -264,10 +265,10 @@ def test_rejected_wins_over_approved(path: Path) -> None:
         (HEADER, "doesn't end with a line break"),
         (f"\ufeff{HEADER}\n", "line 1: the header"),
         (f"{HEADER}\r\n", "line 1: the header"),
-        (f"{HEADER.replace('Speaker', 'Name')}\n", "line 1: the header"),
+        (f"{HEADER.replace(',Speaker', ',Name')}\n", "line 1: the header"),
         (f"{HEADER}\n{ACME_LINE}", "doesn't end with a line break"),
         (f"{HEADER}\n{ACME_LINE}\n\n", "line 3: has 0 cells"),
-        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 16 cells"),
+        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 20 cells"),
         (f"{HEADER}\n{ACME_LINE}\n{ACME_LINE}\n", "line 3: an earlier row has the same"),
         (f'{HEADER}\n"{ACME_LINE}\n', "line 2: not valid CSV"),
     ],
@@ -297,8 +298,12 @@ def test_a_damaged_file_stops_the_export(path: Path, text: str, message: str) ->
         (",26,", ",27,", "Gap \\(weeks\\) is not what"),  # From Layoff Date.
         (",2026-12-01,", ",,", "Layoff Announced is not YYYY-MM-DD"),
         (",2026-12-01,", ",2026-12-23,", "Layoff Announced is in the future"),
-        (",false,", ",FALSE,", "Confirmed AI-Related is not"),
-        (",false,", ",true,", "without an AI statement URL"),
+        (",AI cited,", ",ai cited,", "AI link is not one of"),
+        (",AI cited,", ",,", "AI link is not one of"),
+        (",US,", ",Mars,", "scope is not one of"),
+        ("2026-12-02", "2026-08-30", "not within 3 months"),
+        ("https://www.example.com/statement", "", "statement: URL is missing"),
+        (",26,", ",,", "Gap \\(weeks\\) is not what"),
         ("https://www.example.com/layoff", "javascript:alert(1)", "layoff: URL is not https"),
         ("Acme Rockets Inc", "=Acme Rockets", "quotes or apostrophes"),
         ("Acme Rockets Inc", '"Acme Rockets Inc"', "quotes or apostrophes"),

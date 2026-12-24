@@ -73,7 +73,7 @@ def test_the_backfill_takes_only_a_mode() -> None:
     text = WORKFLOWS["backfill.yml"]
     inputs = text.split("    inputs:\n")[1].split("\npermissions:\n")[0]
     assert re.findall(r"^ {6}(\w+):", inputs, re.MULTILINE) == ["mode"]
-    assert re.findall(r"^ {10}- (\w+)", inputs, re.MULTILINE) == list(backfill.MODES)
+    assert re.findall(r"^ {10}- (\w+)", inputs, re.MULTILINE) == [backfill.SEEDS]
     assert text.count("${{ inputs.") == 1 and "MODE: ${{ inputs.mode }}" in text
 
 

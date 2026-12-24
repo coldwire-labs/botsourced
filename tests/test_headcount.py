@@ -1,8 +1,17 @@
 """Tests for src/headcount.py. All text is invented."""
 
+from datetime import date
+
 import pytest
 
-from src.headcount import Headcount, find_us_numbers, read_headcount
+from src.headcount import (
+    Headcount,
+    choose_scope,
+    find_layoff_sentences,
+    find_number,
+    find_us_numbers,
+    read_headcount,
+)
 
 
 @pytest.mark.parametrize(
@@ -115,3 +124,119 @@ def test_a_person_must_still_confirm_the_us_number() -> None:
 def test_an_upper_limit_in_the_us_is_not_exact() -> None:
     text = "Acme will cut up to 300 jobs in the U.S."
     assert find_us_numbers(text) == {300: (text, False)}
+
+
+# --- Spotify's 6-K of December 9, 2026, word for word ---
+
+SPOTIFY = (
+    "On December 9, 2026, Spotify Technology S.A. (the \u201cCompany\u201d) announced organizational "
+    "changes intended to better align operations with its strategic priorities, including a "
+    "reduction of its workforce by approximately 400 employees, or approximately 5%."
+)
+SPOTIFY_NEXT = (
+    " The Company estimates that it will incur approximately \u20ac40-\u20ac45 million in charges in "
+    "the fourth quarter of 2026, primarily consisting of severance-related payments, partially "
+    "offset by forfeitures of equity awards by departing employees. The Company also intends to "
+    "propose further organizational changes in certain jurisdictions, which are subject to "
+    "consultation with works councils and could affect up to approximately 250 additional roles "
+    "in 2027."
+)
+
+
+@pytest.mark.parametrize("text", [SPOTIFY, SPOTIFY + SPOTIFY_NEXT])
+def test_the_spotify_filing_is_read(text: str) -> None:
+    size = read_headcount(text)
+    assert size and (size.employees, size.workforce_fraction) == (400, 0.05)
+    assert size.sentences == (SPOTIFY,)
+
+
+def test_the_spotify_numbers_are_found_on_a_page() -> None:
+    assert find_number(SPOTIFY, 400, False) == (SPOTIFY, True)
+    assert find_number(SPOTIFY, 5, True) == (SPOTIFY, True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["It cut some of its workforce of 400 employees.", "Layoffs hit some of its 400 employees."],
+)
+def test_total_staff_is_still_not_a_cut(text: str) -> None:
+    assert read_headcount(text) is None and find_number(text, 400, False) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "fraction"),
+    [
+        ("The Company initiated a reduction in force of approximately 66%, which is new.", 0.66),
+        ("The Company will reduce its organizational headcount by approximately 60%.", 0.6),
+        ("It will cut 400 jobs (about 5%) this month.", 0.05),
+        ("It will cut 400 jobs, or 30% of its sales team.", None),
+    ],
+)
+def test_other_ways_to_give_a_share(text: str, fraction: float | None) -> None:
+    size = read_headcount(text)
+    assert (size.workforce_fraction if size else None) == fraction
+
+
+# --- New layoffs in filings of any kind ---
+
+FILED = date(2026, 12, 9)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        SPOTIFY,
+        "The Company will lay off approximately 1,200 employees.",
+        "We are eliminating 300 positions worldwide.",
+        "The reduction in force affects 20% of our workforce.",
+    ],
+)
+def test_a_new_layoff_is_found(text: str) -> None:
+    assert find_layoff_sentences(f"Results were strong.\n{text}\nThank you.", FILED) == [text]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # No layoff words, or no clear number.
+        "The Company has 1,200 employees.",
+        "The storm affected 300 employees.",
+        "Charges relate to workforce reductions.",
+        "The Company may lay off up to 300 employees.",
+        "The Tax Cuts and Jobs Act affected 300 employees.",
+        # Old layoffs that a later report mentions.
+        "On December 1, 2025, the Company issued layoff notices to 1,005 employees.",
+        "In 2025, the Company laid off 300 employees.",
+        "The previously announced layoffs affect 300 employees.",
+        "Costs fell compared to last year, when we laid off 300 employees.",
+        "We laid off 300 employees in the three months ended September 30, 2026.",
+    ],
+)
+def test_other_sentences_are_not_new_layoffs(text: str) -> None:
+    assert find_layoff_sentences(text, FILED) == []
+
+
+def test_last_quarter_is_not_old_in_january() -> None:
+    text = "We laid off 300 employees in the fourth quarter of 2026."
+    assert find_layoff_sentences(text, date(2027, 1, 20)) == [text]
+    assert find_layoff_sentences(text, date(2027, 5, 20)) == []
+
+
+# --- Scope ---
+
+
+@pytest.mark.parametrize(
+    ("text", "employees", "proposed", "scope"),
+    [
+        ("It will cut 300 jobs in Ohio.", 300, "Worldwide", "US"),
+        ("It will cut 1,500 jobs worldwide, including 300 in the U.S.", 1500, "US", "Worldwide"),
+        ("It will cut 1,500 jobs worldwide, including 300 in the U.S.", 300, None, "US"),
+        ("It will cut 300 jobs in Germany.", 300, "Outside US", "Outside US"),
+        # A number without a place is the whole company's.
+        (SPOTIFY, 400, None, "Worldwide"),
+    ],
+)
+def test_scope_comes_from_the_text_first(
+    text: str, employees: int, proposed: str | None, scope: str
+) -> None:
+    assert choose_scope(text, [text], employees, proposed) == scope

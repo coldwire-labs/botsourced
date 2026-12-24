@@ -6,7 +6,11 @@ different numbers. A person still checks every number, against the sentence kept
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+from src import config
 
 MAX_EMPLOYEES = 1_000_000
 MAX_SENTENCE_LENGTH = 400
@@ -39,8 +43,8 @@ OTHER_THING = frozenset(
 )
 
 ADJECTIVE = (
-    r"(?:(?:current|total|overall|entire|existing|global|worldwide|employee|full-time"
-    r"|company-wide) ){0,3}"
+    r"(?:(?:current|total|overall|entire|existing|global|worldwide|organizational|employee"
+    r"|full-time|company-wide) ){0,3}"
 )
 STAFF = r"(?:workforce|headcount|employees|employee base|staff|personnel)"
 OWNER = r"(?:its|our|the company['\u2019]s|the)"
@@ -50,6 +54,17 @@ PERCENTS = (
     re.compile(
         rf"\b{OWNER} {ADJECTIVE}{STAFF} by (?:(?:up to|approximately|about|roughly) ){{0,2}}"
         rf"(?:[0-9.]+ ?%? (?:to|and) )?{PERCENT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\breductions? in (?:force|workforce|headcount|staff) of "
+        rf"(?:(?:up to|approximately|about|roughly) ){{0,2}}{PERCENT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    # "400 employees, or approximately 5%", but not "or 30% of its sales team".
+    re.compile(
+        rf"\b{PEOPLE}(?:,? or |,? \()(?:(?:approximately|about|roughly|around|nearly) )?"
+        rf"{PERCENT_NUMBER}(?! of\b)",
         re.IGNORECASE,
     ),
 )
@@ -66,7 +81,8 @@ UNCLEAR = re.compile(
     re.IGNORECASE,
 )
 TOTAL = re.compile(
-    r"\b(?:(?:of|from) (?:its|our|their|the company['\u2019]s|the)(?: [\w-]+){0,2}"
+    # "of its workforce by 400" is a cut, not a total.
+    r"\b(?:(?:of|from) (?:its|our|their|the company['\u2019]s|the)(?: (?!by\b)[\w-]+){0,2}"
     r"|(?:workforce|headcount|staff|base|team) (?:of|to)|from"
     r"|had|has|have|employs|employed|employ|employing)\s*$",
     re.IGNORECASE,
@@ -112,6 +128,28 @@ NOT_THE_PLACE = re.compile(
     rf"{WORLDWIDE.pattern}|\b(?:includ|such as|some|most|many|part of|outside)", re.IGNORECASE
 )
 
+# A layoff itself, in a filing about anything. CUT alone would match far too much there.
+LAYOFF = re.compile(
+    r"\b(?:reductions? in (?:force|workforce|headcount|staff)"
+    r"|(?:workforce|headcount|staff) reductions?"
+    r"|reduc\w+ (?:in |of |to )?(?:its|our|the|their|the company['\u2019]s) (?:[\w-]+ ){0,3}?"
+    r"(?:workforce|headcount|staff)"
+    r"|lay(?:s|ing)?[ -]?offs?|laid[ -]off"
+    r"|(?:eliminat|cut)\w* (?:[\w,-]+ ){0,6}?(?:positions|roles|jobs|employees))\b",
+    re.IGNORECASE,
+)
+# Signs that a report mentions an earlier layoff.
+EARLIER = re.compile(
+    r"\b(?:previously|compared (?:to|with)|prior[ -](?:year|period|quarter)|last year"
+    r"|(?:months?|quarter|year|weeks) ended|tax cuts?)\b",
+    re.IGNORECASE,
+)
+FULL_DATE = re.compile(
+    r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
+    r" ([0-9]{1,2}), (20[0-9]{2})\b"
+)
+YEAR = re.compile(r"\b20[0-9]{2}\b")
+
 
 @dataclass(frozen=True)
 class Headcount:
@@ -145,6 +183,49 @@ def read_headcount(text: str) -> Headcount | None:
     used += [percents[fraction]] if fraction is not None else []
     sentences = tuple(dict.fromkeys(sentence.strip()[:MAX_SENTENCE_LENGTH] for sentence in used))
     return Headcount(employees, fraction, sentences)
+
+
+def find_layoff_sentences(text: str, filed: date) -> list[str]:
+    """Return each sentence that gives the clear size of a layoff that is new.
+
+    For filings that can be about anything. Reports of results often repeat old layoffs.
+    """
+    found = []
+    for sentence in SENTENCE_END.split(text):
+        is_new_layoff = LAYOFF.search(sentence) and not _is_earlier(sentence, filed)
+        if is_new_layoff and read_headcount(sentence):
+            found.append(sentence.strip())
+    return list(dict.fromkeys(found))
+
+
+def _is_earlier(sentence: str, filed: date) -> bool:
+    if EARLIER.search(sentence):
+        return True
+    oldest = filed - timedelta(days=config.EDGAR_NEW_DAYS)
+    for match in FULL_DATE.finditer(sentence):
+        try:
+            day = datetime.strptime(" ".join(match.groups()), "%B %d %Y").date()
+        except ValueError:
+            continue
+        if day < oldest:
+            return True
+    # A year alone. In January, last year's final quarter is still recent.
+    recent = (filed - timedelta(days=60)).year
+    return any(int(year) < recent for year in YEAR.findall(sentence))
+
+
+def choose_scope(
+    text: str, sentences: Iterable[str], employees: int | None, proposed: str | None = None
+) -> str:
+    """Return where the number applies. Words next to it count more than Claude's answer.
+
+    Without either, it is the whole company's. The caller flags it for the reviewer.
+    """
+    if employees is not None and employees in find_us_numbers(text):
+        return config.SCOPE_US
+    if any(WORLDWIDE.search(sentence) for sentence in sentences):
+        return config.SCOPE_WORLDWIDE
+    return proposed or config.SCOPE_WORLDWIDE
 
 
 def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] | None:
