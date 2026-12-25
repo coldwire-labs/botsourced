@@ -104,10 +104,13 @@ PRESS_WIRES = (
 )
 COMPANY_STATEMENT_DOMAINS = (*PRESS_WIRES, SEC_DOMAIN)
 
+# The project's monthly spending limit for Claude. Every cap together must stay under it.
+CLAUDE_MAX_DOLLARS_PER_MONTH = Decimal("15.00")
+
 # The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
-BACKFILL_MAX_DOLLARS = Decimal("5.00")
+BACKFILL_MAX_DOLLARS = Decimal("12.00")
 BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
-BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("1.80")
+BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("3.50")
 # The weeks mode is paused. The weeks already searched used the old entry rule, so they would
 # have to be searched again.
 BACKFILL_WEEKS_PAUSED = True

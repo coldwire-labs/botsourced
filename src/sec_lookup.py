@@ -1,5 +1,7 @@
 """Find a company's own SEC filings near a date, to confirm a layoff that a news site reported.
 
+It also finds the form type of a filing from the address of one of its pages.
+
 It uses the SEC's documented files: its list of companies, and the list of one company's filings.
 https://www.sec.gov/search-filings/edgar-application-programming-interfaces
 
@@ -13,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from src import config
 from src.collect_edgar import (
@@ -32,6 +35,11 @@ from src.collect_edgar import (
 from src.common import name_words
 
 MAX_LIST_BYTES = 20_000_000
+# A page of a filing. The accession number may be written with or without its hyphens.
+FILING_PAGE = re.compile(
+    r"/Archives/edgar/data/([0-9]{1,10})/([0-9]{10})-?([0-9]{2})-?([0-9]{6})(?![0-9])"
+)
+FORM_NAME = re.compile(r"[A-Z0-9][A-Z0-9 /-]{0,19}")
 
 
 @dataclass(frozen=True)
@@ -110,6 +118,24 @@ class SecLookup:
                     pages,
                 )
 
+    def form_of(self, url: str) -> str:
+        """Return the form type of the filing that a page belongs to, such as 8-K/A.
+
+        It is empty if the address has no accession number, or the SEC's list of the company's
+        newest filings doesn't have it. Raises EdgarError if the SEC can't be read.
+        """
+        page = FILING_PAGE.match(urlsplit(url).path)
+        if not page:
+            return ""
+        cik, accession = page[1].lstrip("0"), "-".join(page.groups()[1:])
+        for filing in self._read:
+            if filing.accession == accession:
+                return filing.form
+        for form, _, listed in _read_list(self._list(cik)):
+            if listed == accession and isinstance(form, str) and FORM_NAME.fullmatch(form):
+                return form
+        return ""
+
     def _match(self, names: Iterable[tuple[str, ...]], ticker: str) -> dict[str, str]:
         """Return the CIK and name of every company that one of the names or the ticker gives."""
         if self._companies is None:
@@ -121,11 +147,15 @@ class SecLookup:
         return found
 
     def _rows(self, cik: str, name: str, window: tuple[date, date]) -> list[IndexRow]:
+        rows = parse_submissions(self._list(cik), cik, name, window)
+        return rows[: config.SEC_CONFIRM_MAX_FILINGS]
+
+    def _list(self, cik: str) -> str | None:
+        """Return the list of one company's filings, or None if the SEC has none."""
         try:
-            text = self._client.get_data(config.SEC_SUBMISSIONS_URL.format(cik=cik), MAX_LIST_BYTES)
+            return self._client.get_data(config.SEC_SUBMISSIONS_URL.format(cik=cik), MAX_LIST_BYTES)
         except NotFoundError:
-            return []
-        return parse_submissions(text, cik, name, window)[: config.SEC_CONFIRM_MAX_FILINGS]
+            return None
 
 
 def parse_companies(text: str) -> Companies:
@@ -150,18 +180,24 @@ def parse_companies(text: str) -> Companies:
     return companies
 
 
-def parse_submissions(
-    text: str, cik: str, name: str, window: tuple[date, date]
-) -> list[IndexRow]:
-    """Return the 8-Ks and 6-Ks filed in a window. The list holds a company's newest filings."""
+def _read_list(text: str | None) -> list[tuple[Any, Any, Any]]:
+    """Return the form, the date and the accession number of each filing, not yet validated."""
+    if text is None:
+        return []
     try:
         recent: dict[str, Any] = json.loads(text)["filings"]["recent"]
         columns = [recent[key] for key in ("form", "filingDate", "accessionNumber")]
-        filings = list(zip(*columns, strict=True))
+        return list(zip(*columns, strict=True))
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise EdgarError("A company's list of filings is not in the expected format") from error
+
+
+def parse_submissions(
+    text: str | None, cik: str, name: str, window: tuple[date, date]
+) -> list[IndexRow]:
+    """Return the 8-Ks and 6-Ks filed in a window. The list holds a company's newest filings."""
     rows: list[IndexRow] = []
-    for form, filed, accession in filings:
+    for form, filed, accession in _read_list(text):
         if form not in FORM_TYPES:
             continue
         try:

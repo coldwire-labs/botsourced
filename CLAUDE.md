@@ -50,7 +50,7 @@ GitHub Actions runs the jobs, and a Cloudflare Worker in `scheduler/` starts the
 - **`weeks` is paused** (`BACKFILL_WEEKS_PAUSED`) and is not an option in the workflow. Turning it on again needs maintainer approval. It runs the discovery search on up to 4 past weeks per run, newest first, over the 52 weeks that end on 2026-12-23. The usual page check, statement search, verification and `Pending` records follow.
 - **`seeds`** reads up to 10 rows without a `Result` from Airtable's `Seeds` table. A seed needs an allowed site and one clear size, or an `Employees Cut` that is on the page. It may look again at a layoff in `data/seen.csv`, but not at a published one. Lead lists such as layoff trackers are for people to read, never a source.
 - **Resume point:** the run logs. Each backfill log lists `weeks_searched` and `weeks_done` (first days only) and `dollars`. A week is done when every layoff it gave is settled, and is searched at most twice. Never move `BACKFILL_LAST_DAY` or delete a backfill log.
-- **Caps, shared by both modes:** $5 in total, $0.50 per run, and $1.80 per month. A run refuses to start if a cap is reached.
+- **Caps, shared by both modes:** $12 in total, $0.50 per run, and $3.50 per month. A run refuses to start if a cap is reached.
 - **Airtable guard:** a run refuses to start if the calls logged this month, the scheduled runs still to come at their caps, and its own cap (7 for weeks, 11 for seeds) add up to more than 900.
 - **Never add a workflow input that names a company.** Public logs show the values that a step is given.
 
@@ -70,7 +70,7 @@ GitHub Actions runs the jobs, and a Cloudflare Worker in `scheduler/` starts the
 | `src/collect_edgar.py` | 8-K and 6-K filings that announce a layoff, from the EDGAR daily index |
 | `src/collect_warn.py` | WARN notices from state files: CA, TX, IL, NC, WA, NY |
 | `src/discover.py` | Claude searches for newly announced large layoffs, the check of each page, and how a lead is confirmed |
-| `src/sec_lookup.py` | Finds one company's own SEC filings near a date, to confirm a lead |
+| `src/sec_lookup.py` | Finds one company's own SEC filings near a date, to confirm a lead, and the form type of a page on sec.gov |
 | `src/robots.py` | Reads the rules in a robots.txt file |
 | `src/common.py` | URL and company name rules shared by several modules |
 | `src/xlsx.py` | Reads cell values from untrusted XLSX files, standard library only |
@@ -98,6 +98,7 @@ GitHub Actions runs the jobs, and a Cloudflare Worker in `scheduler/` starts the
 - Every request sends `User-Agent: Botsourced corrections@coldwirelabs.com`.
 - Stay under 10 requests per second. Use 5 to be safe.
 - Besides the filing archive, read only `https://www.sec.gov/files/company_tickers.json` and `https://data.sec.gov/submissions/CIK##########.json`. Never the full-text search (`efts.sec.gov`).
+- For a sec.gov page from a seed or discovery, `Layoff Source` follows the form type in the submissions file: `SEC 8-K` or `SEC 6-K`, amendments included. Any other form stays `Company statement`, with a CHECK note naming it. If the form is not found, it is `SEC 8-K` with a CHECK note.
 
 **Websites**
 - An entry may rest only on the company's own site, sec.gov, a press-release wire, a state WARN page, or an outlet in `MAJOR_OUTLETS`. Adding an outlet needs maintainer approval.
@@ -118,6 +119,7 @@ GitHub Actions runs the jobs, and a Cloudflare Worker in `scheduler/` starts the
 **Claude API**
 - Model IDs live in `config.py`. `claude-haiku-5-5` for search and extraction, and `claude-sonnet-5-6` for the second check. The second check never sees the first label.
 - Web search costs $10 per 1,000 searches. Hard caps: $0.18 per run ($11.16 in a 31-day month), 4 layoffs per run, 2 searches for the AI link and 2 for the people-first statement. $0.07 is set aside before each layoff, and $0.05 before a people-first search. The discovery search goes first and uses up to 4 searches over two requests, then up to 2 to confirm leads ($0.02 set aside before each), inside the same $0.18.
+- The project's limit is $15 per month (`CLAUDE_MAX_DOLLARS_PER_MONTH`). The worst month, 62 pipeline runs and the backfill's monthly cap, is $14.66, and a test checks it.
 - The backfill has caps of its own, on top of these (see "Backfill"). So does the discovery test.
 - The log explains an empty discovery answer: how many pages the searches returned, by kind of site (`results_...`), and Claude's own counts of the layoffs that it left out, by fixed reason. Those counts decide nothing.
 - Treat everything the model returns as untrusted input. Validate it with `verify.py` before it goes anywhere.

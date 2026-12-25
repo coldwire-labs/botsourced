@@ -44,25 +44,26 @@ About what each part costs:
 | What a month costs | Per month |
 | --- | --- |
 | **Scheduled runs, worst case:** 62 runs in 31 days, each at its $0.18 cap | **$11.16** |
-| **Seeds, worst case** | **$1.80** |
-| **Most in one month** | **$12.96** |
+| **Seeds, worst case** | **$3.50** |
+| **Most in one month** | **$14.66** |
 
-- **Not included:** discovery tests, about $0.05 each time you start one. They are not in the logs in `logs/runs/`.
+- **The project's limit is $15 a month** (`CLAUDE_MAX_DOLLARS_PER_MONTH`). A test checks that the worst month stays under it.
+- **Not included:** pipeline runs that you start by hand, dry runs too, at up to $0.18 each, and discovery tests, about $0.05 each. In the worst month, only $0.34 is left for them. Dry runs and discovery tests are not in the logs in `logs/runs/`.
 - **WARN notices** for fewer than 250 employees cost nothing: they are not searched for (`WARN_MIN_SEARCH_EMPLOYEES`).
 - **Discovery** is two requests per run that look for newly announced layoffs, and at most 2 searches to confirm what they found. All of it counts toward the $0.18, so a run that uses both has room for about 2 AI evidence searches instead of 3. See [Discovery search](#discovery-search).
 - **The costs of the parts are estimates.** Discovery's is based on real runs with one request instead of two. Check the others against the `dollars` in the run logs.
 - **The ceiling can be passed by one request.** The API has no limit on the size of search results, and the code learns a request's cost only when it ends. The run then stops.
-- **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console.** It is the backstop if the caps in the code fail.
+- **Set a [monthly spend limit](https://platform.claude.com/spending/spend-limits) in the Claude Console** to the project's $15. It is the backstop if the caps in the code fail.
 
 **The backfill has caps of its own,** on top of the scheduled runs. Seeds use them, and so would the paused `weeks` mode:
 
 | Cap | Value | Setting |
 | --- | --- | --- |
-| Whole backfill | $5.00 | `BACKFILL_MAX_DOLLARS` |
+| Whole backfill | $12.00 | `BACKFILL_MAX_DOLLARS` |
 | Per run | $0.50 | `BACKFILL_MAX_DOLLARS_PER_RUN` |
-| Per month | $1.80 | `BACKFILL_MAX_DOLLARS_PER_MONTH` |
+| Per month | $3.50 | `BACKFILL_MAX_DOLLARS_PER_MONTH` |
 
-**The $5.00 total never resets.** Once it is used up, seeds stop until a maintainer raises it.
+**The $12.00 total never resets.** Once it is used up, seeds stop until a maintainer raises it.
 
 ### Airtable
 
@@ -188,7 +189,7 @@ To cut off access completely, choose **Delete token** instead.
 
 The scheduler needs a GitHub token to start workflows. **Rotate before: 1 year after you create it.** Put the exact expiry date in your calendar, with a reminder 2 weeks earlier. Once the token expires, no scheduled run starts, and the Worker sends no email about it.
 
-1. On GitHub, open **Settings > Developer settings > Personal access tokens > Fine-grained tokens** and choose **Generate new token**.
+1. On GitHub, open **Settings > Credentials > Fine-grained personal access tokens** and choose **Generate new token**.
 2. Name it `botsourced-scheduler`, choose `coldwire-labs` as the resource owner, and set it to expire in 1 year.
 3. Under **Repository access**, choose **Only select repositories**, then `coldwire-labs/botsourced`.
 4. Under **Repository permissions**, set **Actions** to **Read and write**. GitHub adds **Metadata: Read-only** by itself. Add nothing else.
@@ -332,7 +333,11 @@ GitHub's own schedules never fired in this repo, so a Cloudflare Worker, `botsou
 
 #### Deploying the scheduler
 
-You need a free Cloudflare account, [Node.js](https://nodejs.org) and [the token](#the-schedulers-github-token). `npx` downloads Cloudflare's Wrangler tool when it is needed. From the repo root:
+You need a free Cloudflare account, [Node.js](https://nodejs.org) and [the token](#the-schedulers-github-token). `npx` downloads Cloudflare's Wrangler tool when it is needed.
+
+**On a new Cloudflare account,** first open **Workers & Pages** once in the [dashboard](https://dash.cloudflare.com). This creates the account's `workers.dev` subdomain. Without one, the cron trigger fails with code 10063. The Worker itself stays off that address, because of `workers_dev = false`.
+
+From the repo root:
 
 ```sh
 cd scheduler
@@ -408,6 +413,7 @@ It checks up to 10 rows of the [Seeds table](#the-seeds-table) that have no `Res
 
 - **Fill in** `Company` as the page writes it, `Layoff URL` and `Layoff Announced`. Fill in `Employees Cut` if the page gives several numbers, a range or an upper limit.
 - **Which pages count:** the company's own site, a filing, a press-release wire, or a [listed news outlet](#which-sites-count).
+- **For a page on sec.gov,** the code gets the form type from the SEC and sets `Layoff Source` to match. See [SEC filings](#sec-filings).
 - **Lead lists are for reading only.** Never link a seed to a layoff tracker or list. Find the company's own page or a listed outlet, and link to that. TechCrunch's terms don't allow automated reading, so the code never opens it.
 - **A seed may look again** at a layoff that the pipeline already looked at, but not at a published one. If `Entries` still has a record for the layoff, that record is not changed. Delete it first to get a new one.
 - **For a WARN notice,** link to the state's own page. The code then looks for the company in the files of the six states it reads, within 14 days of your date, and uses the state's date and number. It can't read PDFs, or notices from other states. Washington's list has only the newest notices.
@@ -434,7 +440,7 @@ To try a seed again, fix the row and clear its `Result`.
 | In `errors` | Meaning |
 | --- | --- |
 | `backfill_refused: the weeks mode is paused` | See above |
-| `backfill_refused: the spending cap...` | This month's cap or the $5 total is used up |
+| `backfill_refused: the spending cap...` | This month's cap or the $12 total is used up |
 | `backfill_refused: it could pass the monthly Airtable limit` | Try again later in the month, or next month |
 | `setup_failed: HistoryError` | A log in `logs/runs/` can't be read, so past spending is unknown. Restore it from git |
 
@@ -463,7 +469,7 @@ The log gives the kind of failure for each source, never a URL or page text:
 | `warn_failed: TX WarnError` | The file broke one of our own checks, so its format has probably changed |
 | `edgar_failed: HTTP 403` | The same codes, for SEC EDGAR |
 | `discovery_failed: APITimeoutError`, or another error name | A discovery request, or a search to confirm a lead, failed. Everything else was still used |
-| `sec_lookup_failed: HTTP 403`, or another code | The SEC's files could not be read to confirm a lead |
+| `sec_lookup_failed: HTTP 403`, or another code | The SEC's files could not be read, to confirm a lead or to find a filing's form type. A layoff whose form is not known goes on as `SEC 8-K`, with a CHECK line |
 
 **If a log has the warning `discovery_domains_refused`,** a news outlet has begun to block Claude's search. Nothing was billed for the refused request, and the other one got all 4 searches. A dry run on your own computer shows which site it was. Add it to `SEARCH_BLOCKED_OUTLETS` in `src/config.py`, or the warning comes back in every run.
 
@@ -678,6 +684,7 @@ For each layoff, `src/evidence.py` asks Haiku for one quote that links the compa
 ### SEC filings
 
 - **To confirm a lead,** the code also reads two of the SEC's data files, and nothing else outside the filing archive: `https://www.sec.gov/files/company_tickers.json` and `https://data.sec.gov/submissions/CIK##########.json`. They get the same User-Agent and the same limit of 5 requests per second. The first lists only companies with a ticker, by their legal names.
+- **`Layoff Source` for a page on sec.gov** that a seed or the discovery search gives: the code finds the filing's form type in the second of those files. An 8-K or 6-K, amended or not, gets `SEC 8-K` or `SEC 6-K`. Any other form stays `Company statement`, with a CHECK line that names it. If the form can't be found, it is `SEC 8-K` with a CHECK line.
 - **Each day of filings is read once.** An ordinary day took about 2.5 minutes in December 2026, and a busy one about 10. That is why `pipeline.yml` may run for 150 minutes.
 - **A day is read again** if one of its layoffs is still waiting.
 - **Old layoffs are ignored:** results often repeat them, so a sentence with an earlier date or words such as "last year" doesn't count. This can also drop a new layoff.

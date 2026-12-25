@@ -1321,18 +1321,34 @@ def seed_leads(
             results[record_id] = str(error)
     notices = _seed_notices(seeds.values(), today, report)
     pages = verify.PageClient()
+    sec = SecLookup()
     for record_id, seed in seeds.items():
         lead = _seed_warn_lead(seed, notices)
         if lead is None:
             try:
-                lead = announced_lead(backfill.check_seed_page(seed, pages.get(seed.url)))
+                found = backfill.check_seed_page(seed, pages.get(seed.url))
             except (backfill.SeedError, verify.RefusedError, verify.UnreachableError) as error:
                 prefix = "WARN notice not found; " if backfill.is_government(seed.url) else ""
                 results[record_id] = f"{prefix}{error}"
                 continue
+            if discover.is_sec_page(seed.url):
+                found = discover.label_filing(found, _seed_form(seed.url, sec, report))
+            lead = announced_lead(found)
         lead.notes.insert(0, "Added by hand in the Seeds table, not found by the pipeline.")
         results[record_id] = lead
     return results
+
+
+def _seed_form(url: str, sec: SecLookup, report: Report) -> str:
+    """Return a filing's form type, or an empty text. A failure must not lose the seed."""
+    if any(error.startswith(SEC_LOOKUP_FAILED) for error in report.errors):
+        return ""  # It failed for another seed, so don't keep asking.
+    try:
+        return sec.form_of(url)
+    except collect_edgar.EdgarError as error:
+        report.error(f"{SEC_LOOKUP_FAILED}: {collect_edgar.failure_kind(error)}")
+        report.detail(f"SEC lookup: {error}")
+        return ""
 
 
 def _seed_notices(
