@@ -1,0 +1,19 @@
+{
+  "job": "export",
+  "started_at": "2026-12-25T11:45:24Z",
+  "finished_at": "2026-12-25T11:45:26Z",
+  "exit_code": 0,
+  "errors": [],
+  "warnings": [],
+  "airtable_calls": 1,
+  "added": [
+    "b49caae4e6f920f728f6b60a7f00a83d",
+    "64dbd7813978139f73399998613ba2a1",
+    "735a715d3e6c7cde5ded0d062f0105e3",
+    "92be23c65b2420ff60bfca5b12e87510",
+    "06b56d953fe5f93faa495ba83187b341"
+  ],
+  "withdrawn": [],
+  "rejections": [],
+  "row_count": 5
+}
