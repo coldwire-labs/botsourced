@@ -22,6 +22,7 @@ from src import (
     verify,
 )
 from src.backfill import History, Seed, SeedError
+from src.collect_edgar import EdgarError
 from src.collect_warn import Notice
 from src.public_files import BACKFILL
 from tests.test_airtable import (
@@ -54,11 +55,18 @@ def test_the_weeks_cover_a_year_without_gaps() -> None:
 
 
 def test_the_agreed_caps() -> None:
-    assert config.BACKFILL_MAX_DOLLARS == 5
+    assert config.BACKFILL_MAX_DOLLARS == 12
     assert config.BACKFILL_MAX_DOLLARS_PER_RUN == Decimal("0.50")
-    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("1.80")
+    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("3.50")
     assert config.BACKFILL_WEEKS_PAUSED
     assert config.AIRTABLE_MAX_REQUESTS_PER_MONTH == 900
+
+
+def test_the_worst_month_stays_under_the_spending_limit() -> None:
+    """62 pipeline runs in 31 days, and the seeds, each at their cap."""
+    worst = 62 * config.MATCH_MAX_DOLLARS_PER_RUN + config.BACKFILL_MAX_DOLLARS_PER_MONTH
+    assert config.CLAUDE_MAX_DOLLARS_PER_MONTH == 15
+    assert worst == Decimal("14.66") < config.CLAUDE_MAX_DOLLARS_PER_MONTH
 
 
 @pytest.mark.parametrize(
@@ -66,10 +74,10 @@ def test_the_agreed_caps() -> None:
     [
         ("0", "0", "0.50"),
         ("0.2626", "0.2626", "0.50"),
-        ("1.60", "1.60", "0.20"),
-        ("1.85", "1.85", "-0.05"),
-        ("4.90", "0", "0.10"),
-        ("5.05", "0", "-0.05"),
+        ("3.30", "3.30", "0.20"),
+        ("3.55", "3.55", "-0.05"),
+        ("11.90", "0", "0.10"),
+        ("12.05", "0", "-0.05"),
     ],
 )
 def test_dollars_left(total: str, month: str, left: str) -> None:
@@ -454,7 +462,7 @@ def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
 @pytest.mark.parametrize(
     ("before", "error"),
     [
-        ({"dollars": "1.7500"}, "spending cap"),
+        ({"dollars": "3.4500"}, "spending cap"),
         ({"airtable_calls": 890}, "monthly Airtable limit"),
     ],
 )
@@ -560,6 +568,71 @@ def test_a_warn_notice_is_checked_in_the_states_own_file(world: World) -> None:
     # The dates are the state's, not the ones that were typed.
     assert (entry["Layoff Announced"], entry["Layoff Date"]) == ("2026-03-05", "2026-05-04")
     assert entry["Layoff URL"] == collect_warn.TX_PAGE
+
+
+FILING_URL = "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/ex99-1.htm"
+
+
+def fake_forms(monkeypatch: pytest.MonkeyPatch, answer: str | Exception) -> list[str]:
+    """Answer every question about a filing's form. Return the list of addresses asked about."""
+    asked: list[str] = []
+
+    class FakeSec:
+        def form_of(self, url: str) -> str:
+            asked.append(url)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setattr(run, "SecLookup", FakeSec)
+    return asked
+
+
+@pytest.mark.parametrize(
+    ("form", "source", "note"),
+    [
+        ("8-K", "SEC 8-K", None),
+        ("8-K/A", "SEC 8-K", None),
+        ("6-K", "SEC 6-K", None),
+        ("6-K/A", "SEC 6-K", None),
+        ("10-Q", "Company statement", "lists this filing as form 10-Q"),
+        ("", "SEC 8-K", "form type was not found"),
+    ],
+)
+def test_a_seed_on_sec_gov_gets_its_form(
+    form: str, source: str, note: str | None, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = fake_forms(monkeypatch, form)
+    world.pages[FILING_URL] = WORLD_PAGE
+    row = world.add_seed(**{"Layoff URL": FILING_URL})
+    log = world.go("seeds")
+    assert (log["exit_code"], row["Result"], asked) == (0, "sent to review", [FILING_URL])
+    (entry,) = world.rows()
+    assert (entry["Layoff Source"], entry["Layoff URL"]) == (source, FILING_URL)
+    notes = entry["Reviewer Notes"]
+    assert (note or "Added by hand") in notes
+    assert ("form type was not found" in notes) == (form == "")
+    assert ("the SEC lists" in notes) == (form == "10-Q")
+
+
+def test_a_failed_form_lookup_keeps_the_seeds_and_is_not_repeated(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = fake_forms(monkeypatch, EdgarError("x"))
+    world.pages[FILING_URL] = WORLD_PAGE + "<p>Beta Boats is a rival.</p>"
+    rows = [world.add_seed(Company=n, **{"Layoff URL": FILING_URL}) for n in ("Acme", "Beta Boats")]
+    log = world.go("seeds")
+    assert log["errors"] == ["sec_lookup_failed: EdgarError"] and len(asked) == 1
+    assert [row["Result"] for row in rows] == ["sent to review"] * 2
+    assert {entry["Layoff Source"] for entry in world.rows()} == {"SEC 8-K"}
+
+
+def test_other_seeds_make_no_form_lookup(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = fake_forms(monkeypatch, "8-K")
+    world.pages[PAGE_URL] = WORLD_PAGE
+    world.add_seed()
+    world.go("seeds")
+    assert asked == [] and world.rows()[0]["Layoff Source"] == "News"
 
 
 def test_a_warn_notice_that_is_not_in_the_files(world: World) -> None:

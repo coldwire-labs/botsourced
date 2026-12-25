@@ -26,7 +26,7 @@ from typing import Any
 import anthropic
 
 from src import config, match, public_files, sites, verify
-from src.collect_edgar import EdgarError, Filing, failure_kind
+from src.collect_edgar import FORM_TYPES, EdgarError, Filing, failure_kind
 from src.common import InvalidUrlError, name_words, on_domain, parse_url
 from src.headcount import choose_scope, find_number
 from src.match import MAX_NAME_LENGTH, InvalidAnswerError, Matcher
@@ -597,6 +597,22 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
     )
 
 
+def is_sec_page(url: str) -> bool:
+    return on_domain(parse_url(url)[1], (config.SEC_DOMAIN,))
+
+
+def label_filing(found: Discovery, form: str) -> Discovery:
+    """Set the Layoff Source of a page on sec.gov from its form type, empty if not known."""
+    kind = form.removesuffix("/A")
+    if kind in FORM_TYPES:
+        return replace(found, source=f"SEC {kind}")
+    if form:
+        note = f"CHECK: the SEC lists this filing as form {form}, not as an 8-K or 6-K."
+        return replace(found, source=sites.COMPANY_STATEMENT, notes=(*found.notes, note))
+    note = "CHECK: confirm Layoff Source. The form type was not found, so SEC 8-K is assumed."
+    return replace(found, source=f"SEC {FORM_TYPES[0]}", notes=(*found.notes, note))
+
+
 def filing_note(filing: Filing) -> str:
     return (
         f"Layoff source verified by provenance: SEC {filing.form}, accession "
@@ -828,6 +844,8 @@ def _try_pages(
             problems.append(error)
             checker.result.details.append(f"discovery: {proposal.company}, {url}: {error}")
             continue
+        if is_sec_page(url):
+            found = label_filing(found, _form_of(url, checker))
         others = [
             f"Not used, because {problem}: {other}"
             for other, problem in zip(urls, problems, strict=False)
@@ -837,6 +855,18 @@ def _try_pages(
     for problem in problems:
         checker.result.reasons[f"discovery: {problem}"] += 1
     return None, problems
+
+
+def _form_of(url: str, checker: Checker) -> str:
+    """Ask the SEC for a filing's form type. This is free. It is empty if that is not known."""
+    if checker.result.sec_failure:
+        return ""  # It failed before in this run, so don't keep asking.
+    try:
+        return checker.sec.form_of(url)
+    except EdgarError as error:
+        checker.result.sec_failure = failure_kind(error)
+        checker.result.details.append(f"SEC lookup: {error}")
+        return ""
 
 
 # --- Confirming a lead ---

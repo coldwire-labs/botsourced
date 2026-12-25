@@ -156,6 +156,57 @@ def test_bad_rows_are_left_out() -> None:
     assert list(listed.by_name) == [("good",)] and list(listed.by_ticker) == ["GOOD"]
 
 
+# --- The form type of a page ---
+
+FOLDER = f"https://www.sec.gov/Archives/edgar/data/{CIK}"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        f"{ACCESSION.replace('-', '')}/ex99-1.htm",
+        f"{ACCESSION.replace('-', '')}/{ACCESSION}-index.htm",
+        f"{ACCESSION}.txt",
+    ],
+)
+@pytest.mark.parametrize("form", ["8-K", "6-K/A", "10-Q", "SC 13D"])
+def test_the_form_of_a_page(page: str, form: str) -> None:
+    listed = filings(("4", "2026-12-18", "0000000009-26-000009"), (form, "2025-01-02", ACCESSION))
+    sec = fake(**{SUBMISSIONS: listed})
+    assert SecLookup(sec.client).form_of(f"{FOLDER}/{page}") == form
+    assert [request.full_url for request in sec.requests] == [SUBMISSIONS]
+
+
+@pytest.mark.parametrize(
+    "url", ["https://www.sec.gov/news/a.htm", f"{FOLDER}/", f"{FOLDER}/{'1' * 19}/a.htm"]
+)
+def test_a_page_without_an_accession_number_has_no_form(url: str) -> None:
+    sec = fake()
+    assert SecLookup(sec.client).form_of(url) == "" and sec.requests == []
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [404, filings(("8-K", "2026-12-17", "0000000009-26-000009")), filings(("<b>", "x", ACCESSION))],
+)
+def test_a_filing_that_is_not_listed_has_no_form(listed: Any) -> None:
+    sec = fake(**{SUBMISSIONS: listed})
+    assert SecLookup(sec.client).form_of(f"{FOLDER}/{ACCESSION}.txt") == ""
+
+
+def test_the_form_of_a_filing_already_read_is_known() -> None:
+    url = f"{FOLDER}/{ACCESSION}.txt"
+    read = Filing("6-K", "Acme Corp", CIK, FILED, ACCESSION, url, "", ((url, "text"),))
+    sec = fake()
+    assert SecLookup(sec.client, read=[read]).form_of(url) == "6-K" and sec.requests == []
+
+
+@pytest.mark.parametrize("page", [403, "", "<html>", "[]", "{}"])
+def test_a_failed_form_lookup_is_an_error(page: Any) -> None:
+    with pytest.raises(EdgarError):
+        SecLookup(fake(**{SUBMISSIONS: page}).client).form_of(f"{FOLDER}/{ACCESSION}.txt")
+
+
 # --- The legal name and the ticker ---
 
 

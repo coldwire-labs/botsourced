@@ -61,8 +61,10 @@ class FakePages:
 class FakeSec:
     """Gives the same filings for every company, and notes what was asked for."""
 
-    def __init__(self, *filings: Any) -> None:
+    def __init__(self, *filings: Any, form: str | Exception = "") -> None:
         self.filings = filings
+        self.form = form
+        self.forms_asked: list[str] = []
         self.asked: list[tuple[str, date, str, str]] = []
 
     def find(
@@ -73,6 +75,12 @@ class FakeSec:
             if isinstance(filing, Exception):
                 raise filing
             yield filing
+
+    def form_of(self, url: str) -> str:
+        self.forms_asked.append(url)
+        if isinstance(self.form, Exception):
+            raise self.form
+        return self.form
 
 
 def layoff(**changes: Any) -> dict[str, Any]:
@@ -606,6 +614,48 @@ def test_a_page_that_claude_gave_is_next() -> None:
     assert (found.url, found.source) == (COMPANY_URL, "Company statement")
     assert found.notes[0].endswith(LEAD_URL) and "not read" in found.notes[0]
     assert two.result.counts["confirmed_company"] == 1 and len(two.client.requests) == 2
+
+
+SEC_URL = SEC_FOLDER + "ex99.htm"
+FORMS = [
+    ("8-K", "SEC 8-K", ""),
+    ("8-K/A", "SEC 8-K", ""),
+    ("6-K", "SEC 6-K", ""),
+    ("10-Q", "Company statement", "lists this filing as form 10-Q"),
+    ("", "SEC 8-K", "form type was not found"),
+]
+
+
+@pytest.mark.parametrize("is_lead", [False, True])
+@pytest.mark.parametrize(("form", "source", "note"), FORMS)
+def test_a_page_on_sec_gov_gets_its_form(form: str, source: str, note: str, is_lead: bool) -> None:
+    """The company's filings gave nothing, or it was not a lead, so the page itself is used."""
+    given = (LEAD if is_lead else LAYOFF | {"news_url": None}) | {"company_url": SEC_URL}
+    first, second = answer(), lead_answer(given, urls=(SEC_URL,))
+    if not is_lead:
+        first, second = answer(given, blocks=[search_block(SEC_URL)]), answer()
+    sec = FakeSec(form=form)
+    two = Two(first, second, sec=sec, pages={SEC_URL: TEXT})
+    found = only(two.result)
+    assert (found.url, found.source, sec.forms_asked) == (SEC_URL, source, [SEC_URL])
+    notes = "\n".join(found.notes)
+    assert note in notes
+    assert ("the SEC lists" in notes or "form type" in notes) == bool(note)
+    assert two.result.sec_failure == ""
+
+
+def test_a_failed_form_lookup_keeps_the_layoff_and_is_reported() -> None:
+    sec = FakeSec(form=EdgarError("x"))
+    given = LAYOFF | {"company_url": SEC_URL, "news_url": None}
+    first = answer(given, given | {"company": "Acme"}, blocks=[search_block(SEC_URL)])
+    two = Two(first, answer(), sec=sec, pages={SEC_URL: TEXT})
+    assert [found.source for found in two.result.found] == ["SEC 8-K", "SEC 8-K"]
+    assert two.result.sec_failure and len(sec.forms_asked) == 1
+
+
+def test_a_page_elsewhere_makes_no_form_lookup() -> None:
+    two = Two(answer(LAYOFF), answer(), pages={COMPANY_URL: TEXT})
+    assert only(two.result).source == "Company statement" and two.sec.forms_asked == []
 
 
 @pytest.mark.parametrize(
