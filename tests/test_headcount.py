@@ -6,6 +6,7 @@ import pytest
 
 from src.headcount import (
     Headcount,
+    Mention,
     choose_scope,
     find_layoff_sentences,
     find_number,
@@ -55,7 +56,6 @@ def test_one_clear_size(text: str, employees: int | None, fraction: float | None
         "The plan will affect between 100 and 120 employees.",
         "The plan will affect 100 to 120 employees.",
         "The plan will affect 100-120 employees.",
-        "The plan will affect up to 500 employees.",
         "It will eliminate 200 employees in May and lay off 300 workers in June.",
         "It will reduce its workforce by 10% to 12%.",
         "It will eliminate 80 open positions.",
@@ -151,8 +151,8 @@ def test_a_filing_with_a_count_and_a_share_is_read(text: str) -> None:
 
 
 def test_its_numbers_are_found_on_a_page() -> None:
-    assert find_number(ZORVOX, 700, False) == (ZORVOX, True)
-    assert find_number(ZORVOX, 8, True) == (ZORVOX, True)
+    assert find_number(ZORVOX, 700, False) == Mention(ZORVOX, True)
+    assert find_number(ZORVOX, 8, True) == Mention(ZORVOX, True)
 
 
 @pytest.mark.parametrize(
@@ -212,7 +212,6 @@ def test_a_share_of_positions_is_read(text: str, fraction: float) -> None:
         "The Company will eliminate 15% of sales positions.",
         "The Company will eliminate 15% of open positions.",
         # Not one clear number.
-        "The Company will eliminate up to 15% of positions.",
         "The Company will eliminate 10% to 15% of positions.",
         "It will eliminate 15% of positions and reduce its workforce by 12%.",
     ],
@@ -246,7 +245,7 @@ def test_a_new_layoff_is_found(text: str) -> None:
         "The Company has 1,200 employees.",
         "The storm affected 300 employees.",
         "Charges relate to workforce reductions.",
-        "The Company may lay off up to 300 employees.",
+        "The Company may lay off 300 to 400 employees.",
         "The Tax Cuts and Jobs Act affected 300 employees.",
         # Old layoffs that a later report mentions.
         "On December 1, 2025, the Company issued layoff notices to 1,005 employees.",
@@ -284,3 +283,42 @@ def test_scope_comes_from_the_text_first(
     text: str, employees: int, proposed: str | None, scope: str
 ) -> None:
     assert choose_scope(text, [text], employees, proposed) == scope
+
+
+# --- Upper limits ---
+
+
+@pytest.mark.parametrize(
+    ("text", "size", "limits"),
+    [
+        ("We will eliminate fewer than 4,000 jobs.", (4000, None), ("less than", "")),
+        ("We will eliminate up to approximately 500 jobs.", (500, None), ("up to", "")),
+        ("We will cut our workforce by less than 15%.", (None, 0.15), ("", "less than")),
+        ("The cuts affect less than 15% of our workforce.", (None, 0.15), ("", "less than")),
+        ("We will cut no more than 90 jobs.", (90, None), ("up to", "")),
+        (
+            "We will cut 300 employees, or less than 5% of our workforce.",
+            (300, 0.05),
+            ("", "less than"),
+        ),
+        # The limit is kept if another sentence leaves it out.
+        ("We will cut up to 90 jobs. The 90 jobs will be cut in May.", (90, None), ("up to", "")),
+        # More than a number is not an upper limit.
+        ("We will cut more than 90 jobs.", (90, None), ("", "")),
+    ],
+)
+def test_an_upper_limit_is_kept_with_its_number(
+    text: str, size: tuple[int | None, float | None], limits: tuple[str, str]
+) -> None:
+    found = read_headcount(text)
+    assert found
+    assert (found.employees, found.workforce_fraction) == size
+    assert (found.employees_limit, found.workforce_limit) == limits
+
+
+def test_a_limited_number_is_preferred_to_a_headline() -> None:
+    text = "Acme cuts 4,000 jobs.\nAcme will cut fewer than 4,000 jobs."
+    found = find_number(text, 4000, False)
+    assert found and (found.limit, found.is_exact) == ("less than", True)
+    found = find_number("Acme will cut 300 to 400 jobs.", 400, False)
+    assert found and (found.limit, found.is_exact) == ("", False)

@@ -41,7 +41,9 @@ this layoff.
 - "{config.AI_IN_CONTEXT}": the company states a plan or shift to AI, automation or agents, such \
 as moving its people or money to AI, reorganizing around AI, or making it central to how it works.
 - "{NEITHER}": anything else. This includes reported spending or costs, AI products or features \
-for customers, risk warnings, and general opinions about AI.
+for customers, risk warnings, general opinions about AI, any words from a risk factors, \
+forward-looking statements or cautionary section, and "AI" that is only part of the name, ticker \
+or web address of a company or product.
 
 2. in_context: is the quote a fair picture of what the page says? Answer false if the words \
 around it deny, limit or reverse its meaning, if it is about another company, another layoff or a \

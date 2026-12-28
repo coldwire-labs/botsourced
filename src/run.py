@@ -36,7 +36,9 @@ from src import (
     discover,
     evidence,
     export,
+    limits,
     match,
+    names,
     public_files,
     second_check,
     sites,
@@ -88,6 +90,9 @@ class Lead:
     layoff_source: str
     employees: int | None
     workforce_fraction: float | None = None
+    # One of config.SIZE_LIMITS for each number, or empty.
+    employees_limit: str = ""
+    workforce_limit: str = ""
     scope: str = config.SCOPE_US
     is_filing_date: bool = False
     # The URL and text of each page of the announcement that code has read.
@@ -301,6 +306,7 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
     leads: list[Lead] = []
     for filing in filings:
         size = read_headcount(filing.excerpt)
+        company, name_note = names.plain_name(filing.company, (text for _, text in filing.pages))
         if not size:
             report.counts["edgar_no_clear_headcount"] += 1
             report.detail(f"no clear headcount: {filing.company} {filing.url}")
@@ -310,19 +316,22 @@ def edgar_leads(filings: Iterable[Filing], report: Report) -> list[Lead]:
             f"Layoff source verified by provenance: SEC {filing.form}, accession "
             f"{filing.accession}, filed {filing.filing_date}, fetched from sec.gov.",
             "CHECK: Layoff Date is the filing date, not the layoff date.",
+            *name_note,
             *discover.scope_notes(scope),
             "CHECK: the headcount or % of workforce was read by fixed rules from this text:",
             *(f'"{sentence}"' for sentence in size.sentences),
         ]
         leads.append(
             Lead(
-                company=filing.company,
+                company=company,
                 layoff_announced=filing.filing_date,
                 layoff_date=filing.filing_date,
                 layoff_url=filing.url,
                 layoff_source=f"SEC {filing.form}",
                 employees=size.employees,
                 workforce_fraction=size.workforce_fraction,
+                employees_limit=size.employees_limit,
+                workforce_limit=size.workforce_limit,
                 scope=scope,
                 pages=list(filing.pages),
                 is_filing_date=True,
@@ -338,9 +347,12 @@ def also_reported(source: str) -> str:
 
 
 def second_source(lead: Lead) -> str:
-    size = f"{lead.employees} employees" if lead.employees else "no headcount"
+    size = _limited(f"{lead.employees} employees", lead.employees_limit)
+    if not lead.employees:
+        size = "no headcount"
     if lead.workforce_fraction:
-        size += f", {lead.workforce_fraction:.1%} of the workforce"
+        share = f"{lead.workforce_fraction:.1%} of the workforce"
+        size += f", {_limited(share, lead.workforce_limit)}"
     dates = f"{lead.layoff_announced}"
     if lead.layoff_date != lead.layoff_announced:
         dates += f", layoff date {lead.layoff_date}"
@@ -451,7 +463,7 @@ def priority(lead: Lead) -> tuple[bool, bool, bool, bool, int, str]:
     """
     return (
         lead.is_only_a_notice,
-        not evidence.mentions_ai(lead.pages),
+        not evidence.mentions_ai(lead.pages, lead.company),
         not lead.is_announced,
         lead.employees is not None,
         -(lead.employees or 0),
@@ -606,20 +618,24 @@ def run_discovery(
 
 def announced_lead(item: discover.Discovery) -> Lead:
     pages = [(item.url, item.text)] if item.text else []
+    company, name_note = item.company, []
     if item.filing:
         pages = list(item.filing.pages)
+        company, name_note = names.plain_name(item.company, (text for _, text in pages))
     return Lead(
-        company=item.company,
+        company=company,
         layoff_announced=item.announced_on,
         layoff_date=item.announced_on,
         layoff_url=item.url,
         layoff_source=item.source,
         employees=item.employees,
         workforce_fraction=item.workforce_fraction,
+        employees_limit=item.employees_limit,
+        workforce_limit=item.workforce_limit,
         scope=item.scope,
         is_filing_date=item.filing is not None,
         pages=pages,
-        notes=list(item.notes),
+        notes=[*item.notes, *name_note],
         is_announced=True,
     )
 
@@ -686,7 +702,7 @@ def research_leads(
     settled: dict[str, str] = {}
     left = len(leads)
     for lead in leads[:max_leads]:
-        if matcher is None or not matcher.has_room(config.MATCH_RESERVE_DOLLARS):
+        if matcher is None or not matcher.has_room(limits.load().match_reserve_dollars):
             break
         report.counts[lead.source_count] += 1
         try:
@@ -729,7 +745,7 @@ def research(matcher: match.Matcher, lead: Lead, report: Report) -> Candidate:
     Raises Settled if the layoff can't be an entry.
     """
     size = size_text(lead)
-    pages = evidence.trim_pages(lead.pages, size.split()[0])
+    pages = evidence.trim_pages(lead.pages, size_number(lead), lead.company)
     try:
         found = evidence.find(matcher, lead.event, size, pages)
     except match.InvalidAnswerError as error:
@@ -745,6 +761,9 @@ def research(matcher: match.Matcher, lead: Lead, report: Report) -> Candidate:
     checked = check_page(found.statement, report)
     if isinstance(checked, str):
         raise Settled(f"AI quote page failed: {checked}")
+    if problem := evidence.quote_problem(found.statement.quote, checked.text, lead.company):
+        report.reasons[f"AI quote: {problem}"] += 1
+        raise Settled(f"AI quote refused: {problem}")
     try:
         opinion = second_check.check_label(matcher, found.statement, checked.text, size, pages)
     except match.InvalidAnswerError as error:
@@ -771,7 +790,7 @@ def find_people_first(
     matcher: match.Matcher, lead: Lead, report: Report
 ) -> tuple[match.Statement | None, list[str]]:
     """Look for a people-first statement. The entry goes ahead without one, with a note why."""
-    if not matcher.has_room(config.STATEMENT_RESERVE_DOLLARS):
+    if not matcher.has_room(limits.load().statement_reserve_dollars):
         return None, _without("this run had no budget left to search for one")
     report.counts["statement_searches"] += 1
     try:
@@ -817,12 +836,25 @@ def count_opinion(
 
 
 def size_text(lead: Lead) -> str:
-    """Describe a layoff's size. The first word is the number as a page would write it."""
+    """Describe a layoff's size, with the limit that the company put on it."""
     fraction = lead.workforce_fraction
     percent = f"{fraction * 100:.4g}% of the workforce" if fraction else ""
+    percent = _limited(percent, lead.workforce_limit) if percent else ""
     if lead.employees is None:
         return percent or "unknown"
-    return f"{lead.employees:,} employees" + (f", {percent}" if percent else "")
+    count = _limited(f"{lead.employees:,} employees", lead.employees_limit)
+    return count + (f", {percent}" if percent else "")
+
+
+def size_number(lead: Lead) -> str:
+    """Return the main number as a page would write it."""
+    if lead.employees is not None:
+        return f"{lead.employees:,}"
+    return f"{lead.workforce_fraction * 100:.4g}%" if lead.workforce_fraction else "unknown"
+
+
+def _limited(size: str, limit: str) -> str:
+    return f"{limit} {size}" if limit else size
 
 
 def check_page(statement: match.Statement, report: Report) -> verify.Verification | str:
@@ -883,6 +915,8 @@ def to_candidate(
         employees_cut=lead.employees,
         workforce_fraction=lead.workforce_fraction,
         statement=_said(statement) if statement else None,
+        employees_limit=lead.employees_limit,
+        workforce_limit=lead.workforce_limit,
     )
     text = "\n".join([*notes, *lead.notes])[: airtable.MAX_NOTES_LENGTH]
     return Candidate(entry, ai.confidence, text)
@@ -1028,7 +1062,7 @@ def run_pipeline(
     client: AirtableClient | None = None
     try:
         if not dry_run:
-            cap = config.AIRTABLE_MAX_REQUESTS_PIPELINE
+            cap = limits.load().airtable_max_requests_pipeline
             client = AirtableClient(airtable.read_credentials(), cap)
         seen = read_seen(seen_path)
         match.check_credentials()
@@ -1150,8 +1184,8 @@ def run_backfill(
         return
     client: AirtableClient | None = None
     caps = {
-        backfill.WEEKS: config.AIRTABLE_MAX_REQUESTS_BACKFILL,
-        backfill.SEEDS: config.AIRTABLE_MAX_REQUESTS_SEEDS,
+        backfill.WEEKS: limits.load().airtable_max_requests_backfill,
+        backfill.SEEDS: limits.load().airtable_max_requests_seeds,
     }
     # All of these are checked first, before anything is spent.
     try:
@@ -1181,7 +1215,7 @@ def run_backfill(
     is_affordable = (
         backfill.has_room(dollars, 0)
         if mode == backfill.WEEKS
-        else dollars >= config.MATCH_RESERVE_DOLLARS
+        else dollars >= limits.load().match_reserve_dollars
     )
     if not is_affordable:
         report.error("backfill_refused: the spending cap for the month or the backfill is reached")
@@ -1440,7 +1474,7 @@ def run_discovery_test(report: Report, first: str, last: str, plan: str) -> None
         report.reasons[f"setup: {error}"] += 1
         return
     report.values |= {"plan": plan, "window_start": f"{start}", "window_end": f"{end}"}
-    limit = config.DISCOVERY_TEST_MAX_DOLLARS
+    limit = limits.load().discovery_test_max_dollars
     matcher = sign_in(report, max_dollars=limit)
     if matcher is None:
         return
@@ -1463,7 +1497,8 @@ def run_export(report: Report) -> None:
     """Publish Approved entries and withdraw Rejected ones. Rejections still exit with 1."""
     client: AirtableClient | None = None
     try:
-        client = AirtableClient(airtable.read_credentials(), config.AIRTABLE_MAX_REQUESTS_EXPORT)
+        cap = limits.load().airtable_max_requests_export
+        client = AirtableClient(airtable.read_credentials(), cap)
         result = export.export(client)
     except (AirtableError, export.ExportError) as error:
         # These messages are written to be safe to log.
@@ -1485,7 +1520,8 @@ def run_export(report: Report) -> None:
 def run_cleanup(report: Report) -> None:
     client: AirtableClient | None = None
     try:
-        client = AirtableClient(airtable.read_credentials(), config.AIRTABLE_MAX_REQUESTS_CLEANUP)
+        cap = limits.load().airtable_max_requests_cleanup
+        client = AirtableClient(airtable.read_credentials(), cap)
         result = airtable.clean_up(client)
     except AirtableError as error:
         report.errors.append(f"cleanup_failed: {error}")
@@ -1550,8 +1586,14 @@ def main(arguments: list[str], logs: Path = LOGS_PATH) -> int:
         ),
     }
     report = Report(options.job, datetime.now(UTC))
+    if options.job == BACKFILL:
+        report.values["mode"] = options.mode  # A refused run has a log too.
     try:
+        # First of all, for every job: without its caps, a run must not start.
+        limits.load()
         jobs[options.job](report)
+    except limits.LimitsError as error:
+        report.errors.append(f"limits_refused: {error}")
     except Exception as error:  # The log must be written, and a traceback could show a name.
         report.error("crashed", error)
         frame = traceback.extract_tb(error.__traceback__)[-1]

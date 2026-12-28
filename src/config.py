@@ -59,33 +59,23 @@ CLAUDE_LONG_PROMPT_TOKENS = 100_000
 CLAUDE_PRICES = (Decimal("0.10"), Decimal("0.50"))
 CLAUDE_LONG_PROMPT_PRICES = (Decimal("0.50"), Decimal("2.50"))
 
-# Spending caps. Raising any of them needs maintainer approval and an update to docs/SETUP.md.
-# The AI evidence search goes first for each layoff, then the people-first search.
+# How much a run searches. The caps on spending are in src/limits.py. The AI evidence search goes
+# first for each layoff, then the people-first search.
 EVIDENCE_MAX_SEARCHES = 2
 MATCH_MAX_SEARCHES_PER_COMPANY = 2
 MATCH_MAX_COMPANIES_PER_RUN = 4
-MATCH_MAX_DOLLARS_PER_RUN = Decimal("0.18")
-# Counted for one request whose real cost is unknown, such as after a timeout.
-MATCH_REQUEST_DOLLARS = Decimal("0.035")
-# Set aside before each layoff, for the AI evidence search and the second check. The run stops
-# if this would pass the ceiling above.
-MATCH_RESERVE_DOLLARS = Decimal("0.07")
-# Set aside before the people-first search and its check. Without it, the entry has no statement.
-STATEMENT_RESERVE_DOLLARS = Decimal("0.05")
 
 # AI evidence. The quote may be this many days before or after the announcement.
 EVIDENCE_WINDOW_DAYS = 92
 # How much page text goes with one request.
 EVIDENCE_MAX_TEXT = 12_000
 
-# The discovery search for newly announced layoffs. It shares the ceiling above and goes first.
-# The same rule applies to raising its cap. The searches are split evenly over two requests: one
-# for sites that can support an entry, and one for leads anywhere else.
+# The discovery search for newly announced layoffs. It shares the run's cap and goes first. The
+# searches are split evenly over two requests: one for sites that can support an entry, and one
+# for leads anywhere else.
 DISCOVERY_MAX_SEARCHES = 4
-# Paid searches for a page that confirms a lead or replaces one that turned us away, with one
-# search each, and what each may cost.
+# Paid searches for a page that confirms a lead or replaces one that turned us away.
 CONFIRM_MAX_SEARCHES_PER_RUN = 2
-CONFIRM_RESERVE_DOLLARS = Decimal("0.02")
 DISCOVERY_TIMEOUT_SECONDS = 180
 # For each of the two discovery requests. Their thinking and their list of layoffs did not always
 # fit in CLAUDE_MAX_TOKENS.
@@ -94,10 +84,8 @@ DISCOVERY_MIN_EMPLOYEES = 100
 DISCOVERY_MAX_LAYOFFS = 10
 # A limit on checking all the pages it found.
 DISCOVERY_CHECK_SECONDS = 240.0
-# The discovery test, started by hand for a past window. It makes two requests. The API can't stop
-# a request at a price, so a run that passes this limit fails after the fact.
-DISCOVERY_TEST_MAX_DOLLARS = Decimal("0.06")
-# As long as the pipeline's own window, both ends included.
+# The discovery test, started by hand for a past window. It is as long as the pipeline's own
+# window, both ends included.
 DISCOVERY_TEST_MAX_DAYS = 4
 # Sites where companies publish their own statements and filings.
 PRESS_WIRES = (
@@ -108,28 +96,14 @@ PRESS_WIRES = (
 )
 COMPANY_STATEMENT_DOMAINS = (*PRESS_WIRES, SEC_DOMAIN)
 
-# The project's monthly spending limit for Claude. Every cap together must stay under it.
-# Raised for the 2026 backfill. Put back to 3.50 and 15.00 on 2027-02-01, and the Console limit
-# to $15.
-CLAUDE_MAX_DOLLARS_PER_MONTH = Decimal("20.00")
-
-# The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
-BACKFILL_MAX_DOLLARS = Decimal("12.00")
-BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
-# Raised for the 2026 backfill. Put back to 3.50 and 15.00 on 2027-02-01, and the Console limit
-# to $15.
-BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("7.00")
+# The backfill, started by hand.
 # Set to True to pause the weeks mode.
 BACKFILL_WEEKS_PAUSED = False
-# Weeks searched before this time are searched again. What they cost still counts. The run of
-# December 23 used the old entry rule. The two of December 28 lost layoffs, because news outlets
-# turned our client away and no other page was looked for.
+# Weeks searched before this time don't count as searched, because the rules changed.
 BACKFILL_WEEKS_SINCE = datetime(2026, 12, 28, 18, 45, tzinfo=UTC)
 BACKFILL_MAX_COMPANIES_PER_RUN = 10
 BACKFILL_MAX_WEEKS_PER_RUN = 4
 BACKFILL_MAX_TRIES_PER_WEEK = 2
-# Kept for each lead already found before another week is searched.
-BACKFILL_DOLLARS_PER_LEAD = Decimal("0.04")
 # The 52 weeks that end on this day. Moving it would lose track of the weeks already searched.
 BACKFILL_LAST_DAY = date(2026, 12, 23)
 BACKFILL_WEEKS = 52
@@ -223,17 +197,16 @@ MAJOR_OUTLETS = (
     "washingtonpost.com",
     "wsj.com",
 )
-# These don't let Claude's search read them, as found on December 23, 2026. Its API refuses a
-# whole request that names one, so they are left out of the first discovery request. They stay
-# in MAJOR_OUTLETS, because a seed may still link to them.
+# These don't let Claude's search read them. Its API refuses a whole request that names one, so
+# they are left out of the first discovery request. They stay in MAJOR_OUTLETS, because a layoff
+# added by hand may still link to them.
 SEARCH_BLOCKED_OUTLETS = (
     "apnews.com",
     "bbc.co.uk",
     "bbc.com",
     "dw.com",
     "economist.com",
-    # Left out for another reason: it answers HTTP 403 even to robots.txt, and its results are
-    # biotech layoffs with no link to AI (run of 2026-12-28).
+    # Left out for another reason: it answers HTTP 403 even to robots.txt.
     "fiercebiotech.com",
     "ft.com",
     "latimes.com",
@@ -264,7 +237,7 @@ ROBOTS_MAX_REDIRECTS = 5
 ROBOTS_MAX_TRIES = 3
 
 # Airtable. The Free plan allows 1,000 calls per workspace per month, 1,000 records per base
-# and 5 requests per second. Raising a limit needs an update to the budget in docs/SETUP.md.
+# and 5 requests per second. The caps for each job are in src/limits.py.
 AIRTABLE_URL = "https://api.airtable.com/v0"
 AIRTABLE_TABLE = "Entries"
 AIRTABLE_SEEDS_TABLE = "Seeds"
@@ -272,16 +245,6 @@ AIRTABLE_MAX_REQUESTS_PER_SECOND = 4
 # Airtable's own limits for one request.
 AIRTABLE_BATCH_SIZE = 10
 AIRTABLE_PAGE_SIZE = 100
-# Hard caps for each job. Every attempt counts, including retries.
-AIRTABLE_MAX_REQUESTS_PIPELINE = 7
-# 500 reviewed records, or 400 with one retry. The export runs twice a day.
-AIRTABLE_MAX_REQUESTS_EXPORT = 5
-AIRTABLE_MAX_REQUESTS_CLEANUP = 22
-AIRTABLE_MAX_REQUESTS_BACKFILL = 7
-# Also reads the Seeds table and writes its results, each with a retry.
-AIRTABLE_MAX_REQUESTS_SEEDS = 11
-# The most that all jobs may use. A backfill run won't start if it could pass this.
-AIRTABLE_MAX_REQUESTS_PER_MONTH = 900
 AIRTABLE_MAX_ATTEMPTS = 2
 # How many records one lookup of Pending records may ask for. One page, so one call.
 AIRTABLE_MAX_LOOKUPS = 100
@@ -332,6 +295,9 @@ FIELD_LAYOFF_ANNOUNCED = "Layoff Announced"
 FIELD_LAYOFF_DATE = "Layoff Date"
 FIELD_EMPLOYEES = "Employees Cut"
 FIELD_WORKFORCE = "% of Workforce"
+# How the company limited each number. Blank if it gave the number itself.
+FIELD_EMPLOYEES_LIMIT = "Employees Cut Limit"
+FIELD_WORKFORCE_LIMIT = "% of Workforce Limit"
 FIELD_LAYOFF_URL = "Layoff URL"
 FIELD_LAYOFF_SOURCE = "Layoff Source"
 FIELD_SCOPE = "Scope"
@@ -350,6 +316,9 @@ FIELD_GAP = "Gap (weeks)"
 # The Seeds table also has Company, Layoff URL, Layoff Announced and Employees Cut, as above.
 FIELD_RESULT = "Result"
 
+UP_TO = "up to"
+LESS_THAN = "less than"
+SIZE_LIMITS = (UP_TO, LESS_THAN)
 LAYOFF_SOURCES = ("SEC 8-K", "WARN notice", "Company statement", "News", "SEC 6-K")
 SCOPE_US = "US"
 SCOPE_WORLDWIDE = "Worldwide"

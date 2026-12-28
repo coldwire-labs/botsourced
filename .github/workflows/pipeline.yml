@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: No Airtable calls and no commits. It still spends Claude credit.
+        description: No Airtable calls and no commits. It still makes Claude requests.
         type: boolean
         default: true
 
@@ -51,6 +51,7 @@ jobs:
       - name: Run the pipeline
         run: python -m src.run pipeline ${DRY_RUN:+--dry-run}
         env:
+          LIMITS: ${{ secrets.LIMITS }} # The caps. The run refuses to start without them.
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           AIRTABLE_TOKEN: ${{ !inputs.dry_run && secrets.AIRTABLE_TOKEN || '' }}
           AIRTABLE_BASE_ID: ${{ !inputs.dry_run && secrets.AIRTABLE_BASE_ID || '' }}

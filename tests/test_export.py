@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from src import airtable, config, export
+from src import airtable, config, export, limits
 from src.airtable import Candidate
 from tests.test_airtable import (
     BASE,
@@ -27,13 +27,14 @@ from tests.test_airtable import (
 )
 
 HEADER = (
-    "Company,Scope,Layoff Announced,Layoff Date,Employees Cut,% of Workforce,Layoff URL,"
+    "Company,Scope,Layoff Announced,Layoff Date,Employees Cut,Employees Cut Limit,% of Workforce,"
+    "% of Workforce Limit,Layoff URL,"
     "Layoff Source,AI Link,AI Quote,AI Speaker,AI Statement Date,AI Statement URL,"
     "Statement Quote,Speaker,Statement Date,Statement URL,Gap (weeks),Candidate ID"
 )
 ACME_ID = airtable.candidate_id("Acme Rockets Inc", date(2026, 12, 1))
 ACME_LINE = (
-    "Acme Rockets Inc,US,2026-12-01,2026-12-10,120,,https://www.example.com/layoff,WARN notice,"
+    "Acme Rockets Inc,US,2026-12-01,2026-12-10,120,,,,https://www.example.com/layoff,WARN notice,"
     'AI cited,We will use AI agents for this work,"Sam Example, CFO",2026-12-02,'
     "https://www.example.com/ai,People are at the heart of everything we do,"
     f'"Jo Example, CEO",2026-06-01,https://www.example.com/statement,26,{ACME_ID}'
@@ -58,7 +59,7 @@ def approved(company: str = "Acme Rockets Inc", **changes: Any) -> dict[str, Any
 
 
 def run(path: Path, *rows: dict[str, Any], **options: Any) -> export.ExportResult:
-    fake = FakeAirtable(config.AIRTABLE_MAX_REQUESTS_EXPORT, **options)
+    fake = FakeAirtable(limits.load().airtable_max_requests_export, **options)
     for fields in rows:
         fake.add(fields)
     return export.export(fake.client, path, TODAY)
@@ -268,7 +269,7 @@ def test_rejected_wins_over_approved(path: Path) -> None:
         (f"{HEADER.replace(',Speaker', ',Name')}\n", "line 1: the header"),
         (f"{HEADER}\n{ACME_LINE}", "doesn't end with a line break"),
         (f"{HEADER}\n{ACME_LINE}\n\n", "line 3: has 0 cells"),
-        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 20 cells"),
+        (f"{HEADER}\n{ACME_LINE},\n", "line 2: has 22 cells"),
         (f"{HEADER}\n{ACME_LINE}\n{ACME_LINE}\n", "line 3: an earlier row has the same"),
         (f'{HEADER}\n"{ACME_LINE}\n', "line 2: not valid CSV"),
     ],
@@ -292,8 +293,10 @@ def test_a_damaged_file_stops_the_export(path: Path, text: str, message: str) ->
         ("2026-06-01", "2025-06-01", "over 12 months"),
         (",120,", ',"1,200",', "Employees Cut is not a whole number"),
         (",120,", ",0120,", "Employees Cut is not what"),
-        (",120,,", ",120,0.123,", "% of Workforce is not a number"),
-        (",120,,", ",120,999.9,", "% of workforce is not between"),
+        (",120,,,,", ",120,,0.123,,", "% of Workforce is not a number"),
+        (",120,,,,", ",120,,999.9,,", "% of workforce is not between"),
+        (",120,,,,", ",120,maybe,,,", "Employees Cut Limit is not one of the options"),
+        (",120,,,,", ",120,,,up to,", "% of Workforce Limit is set, but there is no number"),
         (",26,", ",25,", "Gap \\(weeks\\) is not what"),
         (",26,", ",27,", "Gap \\(weeks\\) is not what"),  # From Layoff Date.
         (",2026-12-01,", ",,", "Layoff Announced is not YYYY-MM-DD"),
@@ -363,16 +366,16 @@ def test_nothing_is_written_if_a_later_page_fails(path: Path) -> None:
     assert path.read_bytes() == before
 
 
-def test_400_records_fit_in_the_cap_with_one_retry(path: Path) -> None:
-    rows = [approved(f"Company {n}") for n in range(400)]
+def test_500_records_fit_in_the_cap_with_one_retry(path: Path) -> None:
+    rows = [approved(f"Company {n}") for n in range(500)]
     result = run(path, *rows, faults=[None, http_error(500)])
-    assert result.row_count == 400
-    assert result.request_count == config.AIRTABLE_MAX_REQUESTS_EXPORT == 5
+    assert result.row_count == 500
+    assert result.request_count == limits.load().airtable_max_requests_export
 
 
 def test_the_cap_stops_the_export(path: Path) -> None:
     before = path.read_bytes()
-    rows = [approved(f"Company {n}") for n in range(501)]
+    rows = [approved(f"Company {n}") for n in range(601)]
     with pytest.raises(airtable.RequestLimitError):
         run(path, *rows)
     assert path.read_bytes() == before
@@ -425,3 +428,12 @@ def test_main_needs_credentials(
     monkeypatch.delenv("AIRTABLE_BASE_ID", raising=False)
     assert export.main() == 1
     assert "AIRTABLE_TOKEN is missing" in capsys.readouterr().err
+
+
+def test_an_upper_limit_is_published_next_to_its_number(path: Path) -> None:
+    change = {"% of Workforce": 0.15, "Employees Cut Limit": "up to"}
+    result = run(path, approved(**change, **{"% of Workforce Limit": "less than"}))
+    assert len(result.added) == 1
+    assert ",120,up to,15.0,less than,https" in path.read_text()
+    # Reading the file back accepts what was written.
+    assert run(path).row_count == 1

@@ -26,7 +26,7 @@ from typing import Any
 
 import anthropic
 
-from src import config, match, public_files, sites, verify
+from src import config, limits, match, public_files, sites, verify
 from src.collect_edgar import FORM_TYPES, EdgarError, Filing, failure_kind
 from src.common import InvalidUrlError, name_words, on_domain, parse_url
 from src.headcount import choose_scope, find_number
@@ -260,6 +260,9 @@ class Discovery:
     text: str = field(default="", repr=False)
     # The SEC filing that confirmed a lead.
     filing: Filing | None = field(default=None, repr=False)
+    # One of config.SIZE_LIMITS for each number, or empty.
+    employees_limit: str = ""
+    workforce_limit: str = ""
 
 
 @dataclass(frozen=True)
@@ -560,6 +563,8 @@ class Size:
     sentences: tuple[str, ...]
     # Lines for the reviewer.
     notes: tuple[str, ...]
+    employees_limit: str = ""
+    workforce_limit: str = ""
 
 
 def read_size(proposal: Proposal, text: str) -> Size:
@@ -577,12 +582,19 @@ def read_size(proposal: Proposal, text: str) -> Size:
         raise NumberProblem("the number on the page is under the size limit")
     mentions = [found for found in (count_found, percent_found) if found]
     notes = []
-    if not all(is_exact for _, is_exact in mentions):
-        notes.append("CHECK: the page gives a range or an upper limit, not an exact number.")
+    if not all(found.is_exact for found in mentions):
+        notes.append("CHECK: the page gives a range, not one number.")
     if len(mentions) < sum(value is not None for value in (proposal.employees, percent)):
         notes.append("CHECK: Claude also gave a second number, which is not on the page.")
-    sentences = tuple(dict.fromkeys(sentence for sentence, _ in mentions))
-    return Size(employees, fraction, sentences, tuple(notes))
+    sentences = tuple(dict.fromkeys(found.sentence for found in mentions))
+    return Size(
+        employees,
+        fraction,
+        sentences,
+        tuple(notes),
+        count_found.limit if count_found else "",
+        percent_found.limit if percent_found else "",
+    )
 
 
 def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
@@ -623,6 +635,8 @@ def check_page(proposal: Proposal, page: verify.Page, url: str) -> Discovery:
         tuple(notes),
         scope,
         text,
+        employees_limit=size.employees_limit,
+        workforce_limit=size.workforce_limit,
     )
 
 
@@ -683,6 +697,8 @@ def check_filing(proposal: Proposal, filing: Filing) -> Discovery | None:
             scope,
             text,
             filing,
+            size.employees_limit,
+            size.workforce_limit,
         )
     return None
 
@@ -795,8 +811,8 @@ def _send(matcher: Matcher, request: dict[str, Any], result: DiscoveryResult) ->
         response = matcher.send(request)
     except (anthropic.APIConnectionError, anthropic.InternalServerError):
         # The request may have run and been billed, so count a fixed amount.
-        result.dollars += config.MATCH_REQUEST_DOLLARS
-        matcher.spent += config.MATCH_REQUEST_DOLLARS
+        result.dollars += limits.load().match_request_dollars
+        matcher.spent += limits.load().match_request_dollars
         raise
     dollars = match.cost(response.usage)
     result.dollars += dollars
@@ -984,7 +1000,8 @@ def _search_again(
     """
     if not checker.is_paid:
         return None, [], NOT_CONFIRMED
-    if checker.searches_left <= 0 or not checker.matcher.has_room(config.CONFIRM_RESERVE_DOLLARS):
+    reserve = limits.load().confirm_reserve_dollars
+    if checker.searches_left <= 0 or not checker.matcher.has_room(reserve):
         return None, [], NO_BUDGET
     checker.searches_left -= 1
     urls = [url for url in _search_pages(proposal, checker) if url not in proposal.urls]

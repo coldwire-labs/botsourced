@@ -224,3 +224,10 @@ __marimo__/
 .wrangler/
 node_modules/
 .dev.vars*
+
+# Local only: maintainers' notes and tool settings
+/ops/
+/CLAUDE.md
+/CLAUDE.local.md
+/.claude/
+/docs/SETUP.md

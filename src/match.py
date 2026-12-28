@@ -24,7 +24,7 @@ from typing import Any
 import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError
 
-from src import config, sites
+from src import config, limits, sites
 from src.collect_edgar import NoRedirects, clean_line
 from src.common import InvalidUrlError, on_domain, parse_url
 
@@ -439,7 +439,9 @@ class Matcher:
     ) -> None:
         """The cap is that of a scheduled run, unless the backfill gives its own."""
         check_credentials()
-        self._max_dollars = config.MATCH_MAX_DOLLARS_PER_RUN if max_dollars is None else max_dollars
+        self._max_dollars = (
+            limits.load().match_max_dollars_per_run if max_dollars is None else max_dollars
+        )
         self._client = client or anthropic.Anthropic(
             max_retries=0, timeout=config.CLAUDE_TIMEOUT_SECONDS
         )
@@ -467,7 +469,7 @@ class Matcher:
             response = self.send(request)
         except (anthropic.APIConnectionError, anthropic.InternalServerError) as error:
             # The request may have run and been billed.
-            self._count(Usage(dollars=config.MATCH_REQUEST_DOLLARS))
+            self._count(Usage(dollars=limits.load().match_request_dollars))
             raise RequestFailedError(describe_error(error), False) from error
         except (anthropic.AnthropicError, MatchError) as error:
             # A bad request, a refused sign-in or a spend limit would fail every time.

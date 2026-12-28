@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from src import config
+from src import config, limits
 from src.airtable import (
     CANDIDATE_ID,
     REPO,
@@ -48,7 +48,9 @@ COLUMNS = (
     config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
+    config.FIELD_EMPLOYEES_LIMIT,
     config.FIELD_WORKFORCE,
+    config.FIELD_WORKFORCE_LIMIT,
     config.FIELD_LAYOFF_URL,
     config.FIELD_LAYOFF_SOURCE,
     config.FIELD_AI_LINK,
@@ -120,7 +122,9 @@ def to_cells(record: ApprovedRecord) -> list[str]:
         entry.layoff_announced.isoformat(),
         entry.layoff_date.isoformat(),
         "" if entry.employees_cut is None else str(entry.employees_cut),
+        entry.employees_limit,
         "" if fraction is None else format_percent(fraction),
+        entry.workforce_limit,
         entry.layoff_url,
         entry.layoff_source,
         entry.ai_link,
@@ -181,6 +185,8 @@ def parse_line(line: str, today: date) -> ApprovedRecord:
         employees_cut=int(employees) if employees else None,
         workforce_fraction=float(Decimal(percent) / 100) if percent else None,
         statement=_parse_statement(row),
+        employees_limit=row[config.FIELD_EMPLOYEES_LIMIT],
+        workforce_limit=row[config.FIELD_WORKFORCE_LIMIT],
     )
     check_entry(entry, today)
     said = entry.statement
@@ -336,9 +342,10 @@ def main() -> int:
     """Run the export and print the result as JSON. Exits with 1 if anything needs fixing."""
     client: AirtableClient | None = None
     try:
-        client = AirtableClient(read_credentials(), config.AIRTABLE_MAX_REQUESTS_EXPORT)
+        cap = limits.load().airtable_max_requests_export
+        client = AirtableClient(read_credentials(), cap)
         result = export(client)
-    except (AirtableError, ExportError) as error:
+    except (AirtableError, ExportError, limits.LimitsError) as error:
         calls = client.request_count if client else 0
         print(f"FAILED: {error}. Airtable calls: {calls}", file=sys.stderr)
         return 1

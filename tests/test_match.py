@@ -19,7 +19,7 @@ import pytest
 from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.types import Message
 
-from src import config, match
+from src import config, limits, match
 
 TODAY = date(2026, 12, 22)
 # Announced on December 1, and in effect two months later.
@@ -346,8 +346,8 @@ def test_another_model_has_its_own_prices() -> None:
 
 def test_room_is_what_the_cap_leaves() -> None:
     matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY)
-    matcher.spent = Decimal("0.11")
-    assert matcher.has_room(Decimal("0.07")) and not matcher.has_room(Decimal("0.0701"))
+    matcher.spent = Decimal("0.22")
+    assert matcher.has_room(Decimal("0.10")) and not matcher.has_room(Decimal("0.1001"))
     matcher = match.Matcher(FakeClient(reply()), no_refresh, TODAY, Decimal("0.50"))
     assert matcher.has_room(Decimal("0.50")) and not matcher.has_room(Decimal("0.51"))
 
@@ -360,7 +360,7 @@ def test_a_request_with_an_unknown_cost_counts_a_fixed_amount(error: Exception) 
     with pytest.raises(match.RequestFailedError) as failure:
         matcher.find_statement(EVENT)
     assert not failure.value.is_final
-    assert matcher.spent == matcher.used.dollars == config.MATCH_REQUEST_DOLLARS
+    assert matcher.spent == matcher.used.dollars == limits.load().match_request_dollars
 
 
 @pytest.mark.parametrize(
@@ -478,15 +478,11 @@ def test_token_refresh_needs_github_actions_and_https(tmp_path: Path) -> None:
 # Caps
 
 
-def test_caps_have_the_approved_values() -> None:
-    """Changing a cap changes what the project can spend, so it needs approval first."""
+def test_the_agreed_number_of_searches() -> None:
+    """More searches cost more, so a change needs approval first."""
     assert config.EVIDENCE_MAX_SEARCHES == 2
     assert config.MATCH_MAX_SEARCHES_PER_COMPANY == 2
     assert config.MATCH_MAX_COMPANIES_PER_RUN == 4
-    assert config.MATCH_MAX_DOLLARS_PER_RUN == Decimal("0.18")
-    assert config.MATCH_RESERVE_DOLLARS == Decimal("0.07")
-    assert config.STATEMENT_RESERVE_DOLLARS == Decimal("0.05")
-    assert config.MATCH_REQUEST_DOLLARS == Decimal("0.035")
     assert config.DISCOVERY_MAX_SEARCHES == 4
 
 

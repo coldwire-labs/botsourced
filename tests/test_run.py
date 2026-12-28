@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from src import (
+    limits,
     airtable,
     backfill,
     collect_edgar,
@@ -32,6 +33,7 @@ from tests.test_airtable import (
     block_network,  # noqa: F401 - an autouse fixture
     http_error,
 )
+from tests.conftest import CAPS
 from tests.fake_claude import AI_QUOTE, QUOTE, FakeClaude, ai_evidence, statement, verified
 from tests.test_match import FakeClient, reply, search_block
 
@@ -352,15 +354,15 @@ def test_layoffs_past_the_cap_wait_for_the_next_run(world: World) -> None:
 
 def test_the_run_stops_before_it_could_pass_the_spending_cap(world: World) -> None:
     world.warn.notices = [notice(f"Company {n}", 900 - n) for n in range(4)]
-    world.claude.cost = Decimal("0.06")
+    world.claude.cost = Decimal("0.12")
     assert go(world) == 0
-    # $0.12 is spent, and the next layoff needs $0.07 of the $0.18.
+    # After two, the next one no longer fits under the cap.
     assert world.log()["counts"]["waiting"] == 2
     assert len(world.rows()) == 2
 
 
 def test_the_people_first_search_is_skipped_when_the_budget_is_low(world: World) -> None:
-    world.claude.cost = Decimal("0.14")
+    world.claude.cost = Decimal("0.28")
     assert go(world) == 0
     (row,) = world.rows()
     assert not {"Statement Quote", "Speaker", "Statement Date", "Statement URL"} & set(row)
@@ -410,6 +412,7 @@ def test_the_real_searches_and_checks_fit_together(
     """Uses the real modules, with canned answers in place of Claude's."""
     monkeypatch.undo()
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv(limits.VARIABLE, json.dumps(CAPS))
     for name in match.FORBIDDEN_CREDENTIALS:
         monkeypatch.delenv(name, raising=False)
     ai_url, people_url = "https://www.reuters.com/ai", "https://www.betaboats.com/people"
@@ -1174,7 +1177,7 @@ def test_a_failed_merge_waits_and_is_not_repeated_as_a_new_record(world: World) 
 
 def test_the_worst_run_of_airtable_calls_fits_the_cap(world: World) -> None:
     """The lookup and the update each need a retry, and a candidate is still created."""
-    world.airtable = FakeAirtable(config.AIRTABLE_MAX_REQUESTS_PIPELINE)
+    world.airtable = FakeAirtable(limits.load().airtable_max_requests_pipeline)
     pending(world, month(-1))
     world.warn.notices = [notice(layoff_date=TODAY), notice("Beta Boats", 300)]
     failed = http_error(500)

@@ -40,6 +40,7 @@ jobs:
       - name: Run the cleanup
         run: python -m src.run cleanup
         env:
+          LIMITS: ${{ secrets.LIMITS }} # The caps. The run refuses to start without them.
           AIRTABLE_TOKEN: ${{ secrets.AIRTABLE_TOKEN }}
           AIRTABLE_BASE_ID: ${{ secrets.AIRTABLE_BASE_ID }}
 

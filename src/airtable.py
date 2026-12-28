@@ -68,7 +68,9 @@ EXPORT_FIELDS = (
     config.FIELD_LAYOFF_ANNOUNCED,
     config.FIELD_LAYOFF_DATE,
     config.FIELD_EMPLOYEES,
+    config.FIELD_EMPLOYEES_LIMIT,
     config.FIELD_WORKFORCE,
+    config.FIELD_WORKFORCE_LIMIT,
     config.FIELD_LAYOFF_URL,
     config.FIELD_LAYOFF_SOURCE,
     config.FIELD_AI_LINK,
@@ -154,6 +156,9 @@ class Entry:
     workforce_fraction: float | None = None
     # A people-first statement made before the layoff. Shown when there is one.
     statement: SourcedQuote | None = None
+    # How the company limited each number: one of config.SIZE_LIMITS, or empty.
+    employees_limit: str = ""
+    workforce_limit: str = ""
 
 
 @dataclass(frozen=True)
@@ -573,6 +578,14 @@ def _check_size(entry: Entry) -> None:
         type(fraction) not in (int, float) or not 0.001 <= fraction <= 1
     ):
         raise InvalidRecordError("% of workforce is not between 0.1% and 100%")
+    for number, limit, name in (
+        (employees, entry.employees_limit, config.FIELD_EMPLOYEES_LIMIT),
+        (fraction, entry.workforce_limit, config.FIELD_WORKFORCE_LIMIT),
+    ):
+        if limit not in ("", *config.SIZE_LIMITS):
+            raise InvalidRecordError(f"{name} is not one of the options")
+        if limit and number is None:
+            raise InvalidRecordError(f"{name} is set, but there is no number")
 
 
 def to_fields(candidate: Candidate, today: date) -> dict[str, Any]:
@@ -594,6 +607,8 @@ def to_fields(candidate: Candidate, today: date) -> dict[str, Any]:
         config.FIELD_LAYOFF_ANNOUNCED: entry.layoff_announced.isoformat(),
         config.FIELD_LAYOFF_DATE: entry.layoff_date.isoformat(),
         config.FIELD_EMPLOYEES: entry.employees_cut,
+        config.FIELD_EMPLOYEES_LIMIT: entry.employees_limit or None,
+        config.FIELD_WORKFORCE_LIMIT: entry.workforce_limit or None,
         config.FIELD_WORKFORCE: None if fraction is None else round(fraction, 3),
         config.FIELD_LAYOFF_URL: entry.layoff_url,
         config.FIELD_LAYOFF_SOURCE: entry.layoff_source,
@@ -638,6 +653,8 @@ def from_fields(fields: Mapping[str, Any], today: date) -> ApprovedRecord:
         employees_cut=fields.get(config.FIELD_EMPLOYEES),
         workforce_fraction=fields.get(config.FIELD_WORKFORCE),
         statement=_read_statement(fields),
+        employees_limit=fields.get(config.FIELD_EMPLOYEES_LIMIT) or "",
+        workforce_limit=fields.get(config.FIELD_WORKFORCE_LIMIT) or "",
     )
     check_entry(entry, today)
     return ApprovedRecord(entry, identifier, _check_gap(entry, fields.get(config.FIELD_GAP)))

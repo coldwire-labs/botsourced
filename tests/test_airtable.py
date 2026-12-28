@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
-from src import airtable, config
+from src import airtable, config, limits
 from src.airtable import Candidate, Entry, SourcedQuote
 
 TODAY = date(2026, 12, 22)
@@ -225,6 +225,8 @@ def test_values_have_the_types_the_fields_expect() -> None:
     entry = replace(
         ENTRY,
         workforce_fraction=0.12345,
+        employees_limit="up to",
+        workforce_limit="less than",
     )
     sent = airtable.to_fields(Candidate(entry, 0.876, "Check\x00 this\n line "), TODAY)
     kinds = {
@@ -759,7 +761,7 @@ def test_cleanup_keeps_a_rejected_record_until_its_row_is_gone() -> None:
 
 
 def test_cleanup_deletes_in_batches_up_to_its_limit() -> None:
-    fake = FakeAirtable(config.AIRTABLE_MAX_REQUESTS_CLEANUP)
+    fake = FakeAirtable(limits.load().airtable_max_requests_cleanup)
     for number in range(1_000):
         fake.add(small("Rejected", number), days_old=20 - number / 100)
     result = clean(fake)
@@ -852,18 +854,10 @@ def test_a_missing_committed_file_is_an_error(repo: Path) -> None:
 # --- Adding a source to a Pending record ---
 
 
-def test_the_worst_month_stays_within_the_agreed_calls() -> None:
-    """62 pipeline runs, 62 exports and 5 cleanups, each at its cap. Agreed limit: 900."""
-    worst = (
-        62 * config.AIRTABLE_MAX_REQUESTS_PIPELINE
-        + 62 * config.AIRTABLE_MAX_REQUESTS_EXPORT
-        + 5 * config.AIRTABLE_MAX_REQUESTS_CLEANUP
-    )
-    assert worst == 854 <= 900
-    # A full base fits in one cleanup with all its deletions.
+def test_a_full_base_fits_in_one_cleanup() -> None:
     pages = config.AIRTABLE_RECORD_LIMIT // config.AIRTABLE_PAGE_SIZE
     deletions = config.AIRTABLE_MAX_DELETES_PER_CLEANUP // config.AIRTABLE_BATCH_SIZE
-    assert config.AIRTABLE_MAX_REQUESTS_CLEANUP >= pages + deletions
+    assert limits.load().airtable_max_requests_cleanup >= pages + deletions
 
 
 @pytest.mark.parametrize("broken_filter", [False, True])

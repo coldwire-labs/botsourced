@@ -12,7 +12,7 @@ from typing import Any
 import anthropic
 import pytest
 
-from src import airtable, config, discover, match, public_files, run, verify
+from src import airtable, config, discover, limits, match, public_files, run, verify
 from src.collect_edgar import EdgarError
 from tests.test_discover import COMPANY_URL, NEWS_URL, FakePages, FakeSec, answer, layoff
 from tests.test_match import (
@@ -143,7 +143,7 @@ def test_requests_over_the_limit_fails_the_run_and_still_gives_the_result(job: T
     job.client = FakeClient(answer(RAW, input_tokens=250_000), answer())
     code, log = job.go()
     assert (code, log["errors"]) == (1, ["discovery_test_over_limit"])
-    assert Decimal(log["dollars"]) > config.DISCOVERY_TEST_MAX_DOLLARS == Decimal("0.06")
+    assert Decimal(log["dollars"]) > limits.load().discovery_test_max_dollars
     assert log["control"] == "control_passed"
 
 

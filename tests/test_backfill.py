@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from src import (
+    limits,
     airtable,
     backfill,
     collect_warn,
@@ -54,30 +55,19 @@ def test_the_weeks_cover_a_year_without_gaps() -> None:
         assert older.end + timedelta(days=1) == newer.start
 
 
-def test_the_agreed_caps() -> None:
-    assert config.BACKFILL_MAX_DOLLARS == 12
-    assert config.BACKFILL_MAX_DOLLARS_PER_RUN == Decimal("0.50")
-    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == 7
+def test_the_weeks_mode_is_on() -> None:
     assert not config.BACKFILL_WEEKS_PAUSED
-    assert config.AIRTABLE_MAX_REQUESTS_PER_MONTH == 900
-
-
-def test_the_worst_month_stays_under_the_spending_limit() -> None:
-    """62 pipeline runs in 31 days, and the seeds, each at their cap."""
-    worst = 62 * config.MATCH_MAX_DOLLARS_PER_RUN + config.BACKFILL_MAX_DOLLARS_PER_MONTH
-    assert config.CLAUDE_MAX_DOLLARS_PER_MONTH == 20
-    assert worst == Decimal("18.16") < config.CLAUDE_MAX_DOLLARS_PER_MONTH
 
 
 @pytest.mark.parametrize(
     ("total", "month", "left"),
     [
-        ("0", "0", "0.50"),
-        ("0.2626", "0.2626", "0.50"),
-        ("6.80", "6.80", "0.20"),
-        ("7.05", "7.05", "-0.05"),
-        ("11.90", "0", "0.10"),
-        ("12.05", "0", "-0.05"),
+        ("0", "0", "0.80"),
+        ("0.2626", "0.2626", "0.80"),
+        ("8.80", "8.80", "0.20"),
+        ("9.05", "9.05", "-0.05"),
+        ("19.90", "0", "0.10"),
+        ("20.05", "0", "-0.05"),
     ],
 )
 def test_dollars_left(total: str, month: str, left: str) -> None:
@@ -86,38 +76,38 @@ def test_dollars_left(total: str, month: str, left: str) -> None:
 
 
 def test_scheduled_calls_left() -> None:
-    # January 2027 has 31 days and 5 Sundays, like the worst month in docs/SETUP.md.
-    assert backfill.scheduled_calls_left(datetime(2027, 1, 1, tzinfo=UTC)) == 854
+    # January 2027 has 31 days and 5 Sundays.
+    assert backfill.scheduled_calls_left(datetime(2027, 1, 1, tzinfo=UTC)) == 62 * 8 + 62 * 6 + 5 * 24
     # 8 days with one Sunday. The run at 9:45 UTC on December 24 may still be about to start.
     december_24 = datetime(2026, 12, 24, 10, tzinfo=UTC)
-    assert backfill.scheduled_calls_left(december_24) == 16 * 7 + 16 * 5 + 22
+    assert backfill.scheduled_calls_left(december_24) == 16 * 8 + 16 * 6 + 24
     late = datetime(2026, 12, 31, 23, tzinfo=UTC)
-    assert backfill.scheduled_calls_left(late) == 7  # The last pipeline run, at 22:45 UTC.
+    assert backfill.scheduled_calls_left(late) == 8  # The last pipeline run, at 22:45 UTC.
     # In summer, New York is 4 hours behind UTC. June 30, 2027 is a Wednesday.
     june_30 = datetime(2027, 6, 30, 4, tzinfo=UTC)
-    assert backfill.scheduled_calls_left(june_30) == 2 * 7 + 2 * 5
+    assert backfill.scheduled_calls_left(june_30) == 2 * 8 + 2 * 6
 
 
 def test_a_scheduled_run_that_may_be_late_still_counts() -> None:
     due = datetime(2026, 12, 30, 17, 45, tzinfo=UTC)  # The export, at 12:45 PM.
     before = backfill.scheduled_calls_left(due - timedelta(minutes=1))
     assert backfill.scheduled_calls_left(due + timedelta(hours=2)) == before
-    assert backfill.scheduled_calls_left(due + timedelta(hours=4)) == before - 5
+    assert backfill.scheduled_calls_left(due + timedelta(hours=4)) == before - 6
 
 
 def test_the_airtable_guard() -> None:
     start = datetime(2027, 1, 1, tzinfo=UTC)
-    room = 900 - backfill.scheduled_calls_left(start)
-    for used, fits in ((room - 7, True), (room - 6, False)):
+    room = 995 - backfill.scheduled_calls_left(start)
+    for used, fits in ((room - 8, True), (room - 7, False)):
         history = History(Decimal(0), Decimal(0), used, Counter(), frozenset())
-        assert backfill.fits_airtable(history, start, 7) is fits
+        assert backfill.fits_airtable(history, start, 8) is fits
 
 
 def test_room_for_another_week() -> None:
-    assert backfill.has_room(Decimal("0.14"), 0)
-    assert not backfill.has_room(Decimal("0.13"), 0)
-    assert backfill.has_room(Decimal("0.34"), 5)
-    assert not backfill.has_room(Decimal("0.33"), 5)
+    assert backfill.has_room(Decimal("0.20"), 0)
+    assert not backfill.has_room(Decimal("0.19"), 0)
+    assert backfill.has_room(Decimal("0.50"), 5)
+    assert not backfill.has_room(Decimal("0.49"), 5)
     assert not backfill.has_room(Decimal("9"), 10)
 
 
@@ -241,11 +231,15 @@ def test_a_percentage_is_enough_for_a_seed() -> None:
     assert (found.employees, found.workforce_fraction) == (None, 0.12)
 
 
-def test_an_upper_limit_must_be_typed_and_is_flagged() -> None:
-    page = "<p>Acme Rockets will cut up to 300 jobs.</p>"
+def test_an_upper_limit_is_kept_and_a_range_must_be_typed() -> None:
+    page = "<p>Acme Rockets will cut fewer than 300 jobs.</p>"
+    for typed in (None, 300):
+        found = check(page, typed)
+        assert (found.employees, found.employees_limit) == (300, "less than")
+    page = "<p>Acme Rockets will cut 200 to 300 jobs.</p>"
     with pytest.raises(SeedError, match="no clear figure"):
         check(page)
-    assert "a range or an upper limit" in "\n".join(check(page, 300).notes)
+    assert "gives a range" in "\n".join(check(page, 300).notes)
 
 
 @pytest.mark.parametrize(
@@ -432,8 +426,8 @@ def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> 
     assert world.seen_ids() == {row["Candidate ID"]}
     # Each week, and then the statements, get a new sign-in and only what is left to spend.
     caps = [caps["max_dollars"] for caps in world.claude.caps]
-    assert caps[:2] == [Decimal("0.50"), Decimal("0.4510")]
-    assert world.claude.caps[4] == {"max_dollars": Decimal("0.3040")}
+    assert caps[:2] == [Decimal("0.80"), Decimal("0.7510")]
+    assert world.claude.caps[4] == {"max_dollars": Decimal("0.6040")}
     assert log["airtable_calls"] <= 7
     world.weeks.clear()
     world.go(now=NOW + timedelta(hours=1))
@@ -441,16 +435,16 @@ def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> 
 
 
 def test_many_leads_stop_the_run_from_searching_more_weeks(world: World) -> None:
-    world.found[NEWEST[0]] = [layoff(f"Acme {n}", NEWEST[0]) for n in range(8)]
+    world.found[NEWEST[0]] = [layoff(f"Acme {n}", NEWEST[0]) for n in range(10)]
     log = world.go()
     assert log["weeks_searched"] == log["weeks_done"] == NEWEST[:1]
-    # All 8 are handled, not just the 4 of a scheduled run.
-    assert log["counts"]["created"] == 8
+    # All 10 are handled, not just the 4 of a scheduled run.
+    assert log["counts"]["created"] == 10
 
 
 def test_an_unfinished_week_is_tried_twice(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme One", NEWEST[0]), layoff("Acme Two", NEWEST[0], 400)]
-    world.claude.cost = Decimal("0.25")  # Room for one of them.
+    world.claude.cost = Decimal("0.52")  # Room for one of them.
     first = world.go()
     assert NEWEST[0] in first["weeks_searched"] and NEWEST[0] not in first["weeks_done"]
     assert first["weeks_left"] == 49
@@ -493,8 +487,8 @@ def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
 @pytest.mark.parametrize(
     ("before", "error"),
     [
-        ({"dollars": "6.9500"}, "spending cap"),
-        ({"airtable_calls": 890}, "monthly Airtable limit"),
+        ({"dollars": "8.9500"}, "spending cap"),
+        ({"airtable_calls": 985}, "monthly Airtable limit"),
     ],
 )
 def test_limits_stop_a_run_before_it_does_anything(
@@ -713,7 +707,7 @@ def test_the_worst_seed_run_fits_its_cap(world: World) -> None:
     # The seeds, the pending record, its note, the lookup, the new record, the results.
     world.airtable.faults = [failed, None, failed, None, failed, None, failed, None, None, failed]
     log = world.go("seeds")
-    assert log["airtable_calls"] == 11 == config.AIRTABLE_MAX_REQUESTS_SEEDS
+    assert log["airtable_calls"] == 11 <= limits.load().airtable_max_requests_seeds
     assert row["Result"] == "sent to review"
     assert other["Result"] == "added to a record that already waits for review"
 

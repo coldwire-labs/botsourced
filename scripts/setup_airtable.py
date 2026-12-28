@@ -11,7 +11,11 @@ FIELDS = [
     {"name": "Layoff Announced", "type": "date", "options": ISO_DATE},
     {"name": "Layoff Date", "type": "date", "options": ISO_DATE},
     {"name": "Employees Cut", "type": "number", "options": {"precision": 0}},
+    {"name": "Employees Cut Limit", "type": "singleSelect", "options": {"choices": [
+        {"name": "up to"}, {"name": "less than"}]}},
     {"name": "% of Workforce", "type": "percent", "options": {"precision": 1}},
+    {"name": "% of Workforce Limit", "type": "singleSelect", "options": {"choices": [
+        {"name": "up to"}, {"name": "less than"}]}},
     {"name": "Layoff URL", "type": "url"},
     {"name": "Layoff Source", "type": "singleSelect", "options": {"choices": [
         {"name": "SEC 8-K"}, {"name": "WARN notice"}, {"name": "Company statement"}, {"name": "News"},

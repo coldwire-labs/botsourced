@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from src import config, discover, sites, verify
+from src import config, discover, limits, sites, verify
 from src.collect_edgar import clean_line
 from src.common import name_words, on_domain, parse_url
 from src.headcount import choose_scope, find_number, read_headcount
@@ -40,11 +40,6 @@ SCHEDULE: tuple[tuple[str, int, int, int | None], ...] = (
     (EXPORT, 12, 45, None),
     (CLEANUP, 14, 45, 6),  # Sunday, as Python counts.
 )
-CAPS = {
-    PIPELINE: config.AIRTABLE_MAX_REQUESTS_PIPELINE,
-    EXPORT: config.AIRTABLE_MAX_REQUESTS_EXPORT,
-    CLEANUP: config.AIRTABLE_MAX_REQUESTS_CLEANUP,
-}
 # A scheduled run can start late, or wait for this one.
 LATE = timedelta(hours=3)
 
@@ -127,15 +122,22 @@ def read_history(logs: Path, now: datetime) -> History:
 
 def dollars_left(history: History) -> Decimal:
     """Return what this run may spend, under the caps for a run, a month and the whole backfill."""
+    caps = limits.load()
     return min(
-        config.BACKFILL_MAX_DOLLARS_PER_RUN,
-        config.BACKFILL_MAX_DOLLARS_PER_MONTH - history.month_dollars,
-        config.BACKFILL_MAX_DOLLARS - history.total_dollars,
+        caps.backfill_max_dollars_per_run,
+        caps.backfill_max_dollars_per_month - history.month_dollars,
+        caps.backfill_max_dollars - history.total_dollars,
     )
 
 
 def scheduled_calls_left(now: datetime) -> int:
     """Return the most Airtable calls that this month's remaining scheduled runs can make."""
+    caps = limits.load()
+    cap_of = {
+        PIPELINE: caps.airtable_max_requests_pipeline,
+        EXPORT: caps.airtable_max_requests_export,
+        CLEANUP: caps.airtable_max_requests_cleanup,
+    }
     calls = 0
     day = now.astimezone(NEW_YORK).date() - timedelta(days=1)
     while day <= now.date() + timedelta(days=31):
@@ -144,7 +146,7 @@ def scheduled_calls_left(now: datetime) -> int:
             due = local.astimezone(UTC)
             is_this_month = (due.year, due.month) == (now.year, now.month)
             if is_this_month and due > now - LATE and weekday in (None, day.weekday()):
-                calls += CAPS[job]
+                calls += cap_of[job]
         day += timedelta(days=1)
     return calls
 
@@ -152,7 +154,7 @@ def scheduled_calls_left(now: datetime) -> int:
 def fits_airtable(history: History, now: datetime, cap: int) -> bool:
     """Tell whether this run fits the month's calls, even if every later run reaches its cap."""
     worst = history.month_calls + scheduled_calls_left(now) + cap
-    return worst <= config.AIRTABLE_MAX_REQUESTS_PER_MONTH
+    return worst <= limits.load().airtable_max_requests_per_month
 
 
 # --- Weeks ---
@@ -177,9 +179,9 @@ def weeks_left(history: History) -> list[Week]:
 
 def has_room(left: Decimal, leads: int) -> bool:
     """Tell whether to search another week. The leads found so far must be affordable first."""
-    kept = leads * config.BACKFILL_DOLLARS_PER_LEAD
+    kept = leads * limits.load().backfill_dollars_per_lead
     # One reserve for the discovery search, and one for a company it finds.
-    needed = 2 * config.MATCH_RESERVE_DOLLARS
+    needed = 2 * limits.load().match_reserve_dollars
     return leads < config.BACKFILL_MAX_COMPANIES_PER_RUN and left - kept >= needed
 
 
@@ -242,6 +244,7 @@ def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
     fraction = size.workforce_fraction if size else None
     sentences = size.sentences if size else ()
     is_exact = True
+    employees_limit = size.employees_limit if size else ""
     if seed.employees is None:
         if size is None:
             raise SeedError(NO_CLEAR_FIGURE)
@@ -251,8 +254,8 @@ def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
         found = find_number(text, employees, False)
         if found is None:
             raise SeedError("Employees Cut is not on the page")
-        sentence, is_exact = found
-        sentences = tuple(dict.fromkeys((sentence, *sentences)))
+        is_exact, employees_limit = found.is_exact, found.limit
+        sentences = tuple(dict.fromkeys((found.sentence, *sentences)))
     if (employees or 0) < config.MIN_EMPLOYEES and (fraction or 0) < config.MIN_WORKFORCE_FRACTION:
         raise SeedError("the figure is under the size limit")
     source, site_check = allowed
@@ -262,7 +265,7 @@ def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
     if not verify.has_date(seed.announced_on, text, page.html):
         notes.append("CHECK: Layoff Announced was typed by hand. It was not found on the page.")
     if not is_exact:
-        notes.append("CHECK: the page gives a range or an upper limit, not an exact number.")
+        notes.append("CHECK: the page gives a range, not one number.")
     notes += [
         *discover.scope_notes(scope),
         "If the jobs are all in other countries, set Scope to Outside US and add the country here.",
@@ -279,6 +282,8 @@ def check_seed_page(seed: Seed, page: verify.Page) -> discover.Discovery:
         tuple(notes),
         scope,
         text,
+        employees_limit=employees_limit,
+        workforce_limit=size.workforce_limit if size else "",
     )
 
 

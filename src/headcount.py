@@ -1,8 +1,8 @@
 """Read the size of a layoff from text, with fixed rules. No LLM.
 
 An 8-K gives its numbers only in prose. A number is used only if the text has a single clear
-one. Ranges, upper limits and total staff numbers are refused, and so is a text with two
-different numbers. A person still checks every number, against the sentence kept with it.
+one. Ranges and total staff numbers are refused, and so is a text with two different numbers. An
+upper limit, such as "fewer than 4,000", is kept together with the words that limit it. A person still checks every number, against the sentence kept with it.
 """
 
 import re
@@ -49,21 +49,23 @@ ADJECTIVE = (
 STAFF = r"(?:workforce|headcount|employees|employee base|staff|personnel)"
 OWNER = r"(?:its|our|the company['\u2019]s|the)"
 PERCENT_NUMBER = r"(?<![\w$.,])(?P<number>[0-9]{1,3}(?:\.[0-9]{1,2})?) ?(?:%|percent\b)"
+# What can limit a number.
+LIMIT_WORDS = "up to|as many as|no more than|fewer than|less than|under"
 PERCENTS = (
     re.compile(rf"{PERCENT_NUMBER} of {OWNER} {ADJECTIVE}{STAFF}\b", re.IGNORECASE),
     re.compile(
-        rf"\b{OWNER} {ADJECTIVE}{STAFF} by (?:(?:up to|approximately|about|roughly) ){{0,2}}"
+        rf"\b{OWNER} {ADJECTIVE}{STAFF} by (?:(?:{LIMIT_WORDS}|approximately|about|roughly) ){{0,2}}"
         rf"(?:[0-9.]+ ?%? (?:to|and) )?{PERCENT_NUMBER}",
         re.IGNORECASE,
     ),
     re.compile(
         rf"\breductions? in (?:force|workforce|headcount|staff) of "
-        rf"(?:(?:up to|approximately|about|roughly) ){{0,2}}{PERCENT_NUMBER}",
+        rf"(?:(?:{LIMIT_WORDS}|approximately|about|roughly) ){{0,2}}{PERCENT_NUMBER}",
         re.IGNORECASE,
     ),
     # "400 employees, or approximately 5%", but not "or 30% of its sales team".
     re.compile(
-        rf"\b{PEOPLE}(?:,? or |,? \()(?:(?:approximately|about|roughly|around|nearly) )?"
+        rf"\b{PEOPLE}(?:,? or |,? \()(?:(?:{LIMIT_WORDS}|approximately|about|roughly|around|nearly) ){{0,2}}"
         rf"{PERCENT_NUMBER}(?! of\b)",
         re.IGNORECASE,
     ),
@@ -85,13 +87,18 @@ REDUCES = re.compile(
 
 # What can come just before a number.
 ABOUT = re.compile(
-    r"(?:\b(?:approximately|about|roughly|around|nearly|an estimated|some|over|more than"
+    r"(?:\b(?:approximately|about|roughly|around|nearly|an estimated|some|over|(?<!no )more than"
     r"|at least|a total of)|~)\s*$",
     re.IGNORECASE,
 )
+# An upper limit. Both kinds can be shown: the number is not the size, but it is what was said.
+LIMITS = (
+    (config.UP_TO, re.compile(r"\b(?:up to|as many as|no more than|a maximum of)\s*$", re.IGNORECASE)),
+    (config.LESS_THAN, re.compile(r"\b(?:(?:fewer|less) than|under)\s*$", re.IGNORECASE)),
+)
+# A range. Neither end is the size.
 UNCLEAR = re.compile(
-    r"(?:\b(?:up to|as many as|(?:fewer|less|no more) than|a maximum of|between)"
-    r"|[0-9]\s*(?:%|percent)?\s*(?:to|and|or|-|\u2013|\u2014))\s*$",
+    r"(?:\bbetween|[0-9]\s*(?:%|percent)?\s*(?:to|and|or|-|\u2013|\u2014))\s*$",
     re.IGNORECASE,
 )
 TOTAL = re.compile(
@@ -174,22 +181,32 @@ class Headcount:
     workforce_fraction: float | None
     # Where the numbers came from, word for word.
     sentences: tuple[str, ...]
+    # One of config.SIZE_LIMITS for each number, or empty.
+    employees_limit: str = ""
+    workforce_limit: str = ""
 
 
 def read_headcount(text: str) -> Headcount | None:
     """Return the one clear headcount, the one clear percentage, or None if there is neither."""
     counts: dict[int | None, str] = {}
     percents: dict[float | None, str] = {}
+    # The first limit that the text puts on each number.
+    count_limits: dict[int | None, str] = {}
+    percent_limits: dict[float | None, str] = {}
     for sentence in SENTENCE_END.split(text):
         if not CUT.search(sentence):
             continue
         for match in COUNT.finditer(sentence):
             if _is_count(match):
-                counts.setdefault(_read_count(match), sentence)
+                count = _read_count(match)
+                counts.setdefault(count, sentence)
+                count_limits[count] = count_limits.get(count) or limit_of(match)
         patterns = (*PERCENTS, PERCENT_OF_JOBS) if REDUCES.search(sentence) else PERCENTS
         for pattern in patterns:
             for match in pattern.finditer(sentence):
-                percents.setdefault(_read_percent(match), sentence)
+                percent = _read_percent(match)
+                percents.setdefault(percent, sentence)
+                percent_limits[percent] = percent_limits.get(percent) or limit_of(match)
     employees = _only(counts)
     fraction = _only(percents)
     if employees is None and fraction is None:
@@ -197,7 +214,13 @@ def read_headcount(text: str) -> Headcount | None:
     used = [counts[employees]] if employees is not None else []
     used += [percents[fraction]] if fraction is not None else []
     sentences = tuple(dict.fromkeys(sentence.strip()[:MAX_SENTENCE_LENGTH] for sentence in used))
-    return Headcount(employees, fraction, sentences)
+    return Headcount(
+        employees,
+        fraction,
+        sentences,
+        count_limits.get(employees, "") if employees is not None else "",
+        percent_limits.get(fraction, "") if fraction is not None else "",
+    )
 
 
 def find_layoff_sentences(text: str, filed: date) -> list[str]:
@@ -243,11 +266,22 @@ def choose_scope(
     return proposed or config.SCOPE_WORLDWIDE
 
 
-def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] | None:
-    """Return the sentence about job cuts that has this number, and whether it is exact.
+@dataclass(frozen=True)
+class Mention:
+    """A sentence about job cuts that has a given number."""
 
-    It is not exact if the text says "up to" or gives a range. A total number of staff is not
-    a match. The text is a news page or press release, which uses more words for cuts.
+    sentence: str
+    # False if the number is one end of a range.
+    is_exact: bool
+    # One of config.SIZE_LIMITS, or empty.
+    limit: str = ""
+
+
+def find_number(text: str, number: float, is_percent: bool) -> Mention | None:
+    """Return the sentence about job cuts that has this number.
+
+    A sentence that limits the number, as in "up to 500", is preferred to one that leaves the
+    limit out, as headlines do. A range comes last. A total number of staff is not a match. The text is a news page or press release, which uses more words for cuts.
     """
     if is_percent:
         written = rf"{re.escape(f'{number:g}')}(?:\.0)?"
@@ -256,7 +290,8 @@ def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] 
         written = rf"(?:{int(number):,}|{int(number)})"
         after = r"(?![\d.,]*\d)(?! ?(?:%|percent|per cent|million|billion))\b"
     pattern = re.compile(rf"(?<![\w$.,])(?P<number>{written}){after}", re.IGNORECASE)
-    unclear = ""
+    unclear: Mention | None = None
+    exact: Mention | None = None
     for sentence in SENTENCE_END.split(text):
         if not (CUT.search(sentence) or NEWS_CUT.search(sentence)):
             continue
@@ -265,10 +300,19 @@ def find_number(text: str, number: float, is_percent: bool) -> tuple[str, bool] 
             if not is_percent and TOTAL.search(before):
                 continue
             shown = sentence.strip()[:MAX_SENTENCE_LENGTH]
-            if not UNCLEAR.search(before):
-                return shown, True
-            unclear = unclear or shown
-    return (unclear, False) if unclear else None
+            if UNCLEAR.search(before):
+                unclear = unclear or Mention(shown, False)
+            elif limit := limit_of(match):
+                return Mention(shown, True, limit)
+            else:
+                exact = exact or Mention(shown, True)
+    return exact or unclear
+
+
+def limit_of(match: re.Match[str]) -> str:
+    """Return the kind of upper limit that the words just before a number set, or nothing."""
+    before = _before(match)
+    return next((name for name, words in LIMITS if words.search(before)), "")
 
 
 def find_us_numbers(text: str) -> dict[int, tuple[str, bool]]:
@@ -293,7 +337,7 @@ def find_us_numbers(text: str) -> dict[int, tuple[str, bool]]:
             if not is_people or not 1 <= number <= MAX_EMPLOYEES or TOTAL.search(_before(match)):
                 continue
             if _is_us(before, after):
-                is_exact = not UNCLEAR.search(_before(match))
+                is_exact = not (UNCLEAR.search(_before(match)) or limit_of(match))
                 old = found.get(number)
                 if old is None or (is_exact and not old[1]):
                     found[number] = (sentence.strip()[:MAX_SENTENCE_LENGTH], is_exact)

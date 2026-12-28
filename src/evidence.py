@@ -14,9 +14,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from src import config, match, sites
+from src import config, match, sites, verify
 from src.collect_edgar import clean_line
-from src.common import excerpt
+from src.common import excerpt, name_words
+from src.headcount import SENTENCE_END
 from src.match import (
     MAX_NAME_LENGTH,
     MAX_SPEAKER_LENGTH,
@@ -32,6 +33,32 @@ type PageText = tuple[str, str]
 AI_WORD = re.compile(
     r"\b(?:AI|A\.I\.|[Aa]rtificial [Ii]ntelligence|[Aa]utomat(?:ion|e[ds]?|ing)|[Aa]gentic)(?!\w)"
 )
+
+# What a quote must have, besides a name: AI, automation or agents, as the entry rules say.
+LINK_WORD = re.compile(
+    rf"{AI_WORD.pattern}|\b(?:[Aa]utomations|[Aa]gents?|[Mm]achine [Ll]earning|[Rr]obot(?:s|ics)?)\b"
+)
+TICKER = re.compile(
+    r"\b(?:NYSE(?: American| Arca)?|N(?:asdaq|ASDAQ)\w*|TSXV?|LSE|OTC\w*)\s?:\s?[A-Z][A-Z.]{0,5}\b"
+)
+ADDRESS = re.compile(r"(?:https?://\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:ai|AI|com|io|net|org)\b)")
+# Legal text that says what could happen, not what the company is doing.
+BOILERPLATE_HEADING = re.compile(
+    r"\W*(?:(?:item\s+1a\W+)?risk factors|(?:(?:special |cautionary )?(?:note|statements?|language)"
+    r" (?:regarding|concerning|about|on) )?forward[- ]looking (?:statements?|information)"
+    r"|safe harbor|cautionary (?:note|statements?|language))\b.{0,80}$",
+    re.IGNORECASE,
+)
+BOILERPLATE = re.compile(
+    r"forward[- ]looking (?:statement|information)|Private Securities Litigation Reform Act"
+    r"|safe harbor|\brisk factors\b|\brisks and uncertainties\b"
+    r"|\bcould cause (?:our |the )?actual results\b|\bactual results (?:may|could|might) differ"
+    r"|\b(?:could|may|might) (?:\w+ ){0,3}?(?:adversely|harm|negatively|materially)\b",
+    re.IGNORECASE,
+)
+MAX_HEADING = 80
+# A longer block is not one paragraph, so it is judged sentence by sentence.
+MAX_PARAGRAPH = 3_000
 
 SYSTEM_PROMPT = f"""\
 You research public statements for a tracker of layoffs that shows what each company itself said \
@@ -56,7 +83,11 @@ These never count:
 - reported spending or costs, such as "an increase in cloud and AI spend"
 - AI products or features for customers, and their sales, unless the quoted words also state \
 that the company is shifting its own people, money or strategy to AI
-- risk warnings, and general opinions about AI, the industry or the economy
+- anything in a risk factors, forward-looking statements, safe harbor or cautionary section, or \
+any warning of what could go wrong, even if it names AI
+- general opinions about AI, the industry or the economy
+- "AI" inside the name, ticker or web address of a company, product or team, such as "Example AI \
+Inc." or "NYSE: AI". The quoted words must link to AI without that name
 - why an analyst, a journalist, a union, a former employee or an unnamed source thinks the jobs \
 were cut, even if it is likely to be true
 - a headline, or a journalist's own words, including a paraphrase of an executive
@@ -105,12 +136,57 @@ class Evidence:
     site_check: str
 
 
-def mentions_ai(pages: Iterable[PageText]) -> bool:
-    return any(AI_WORD.search(text) for _, text in pages)
+def without_boilerplate(text: str) -> str:
+    """Leave out risk factors and forward-looking statements. The text has one block per line."""
+    kept: list[str] = []
+    is_boilerplate = False
+    for line in text.splitlines():
+        if BOILERPLATE_HEADING.match(line):
+            is_boilerplate = True
+        elif is_boilerplate and _is_heading(line):
+            is_boilerplate = False
+        if not is_boilerplate:
+            sentences = SENTENCE_END.split(line) if len(line) > MAX_PARAGRAPH else [line]
+            kept.append(" ".join(part for part in sentences if not BOILERPLATE.search(part)))
+    return "\n".join(line for line in kept if line)
 
 
-def trim_pages(pages: Iterable[PageText], size_text: str) -> list[PageText]:
-    """Return the parts worth reading: around the layoff's size, and each sentence about AI."""
+def _is_heading(line: str) -> bool:
+    """Tell whether a line starts a new section. Subheadings about risks do not."""
+    is_short = len(line) <= MAX_HEADING and not line.endswith((".", ",", ";", ":"))
+    return is_short and line[:1].isupper() and not re.search(r"\brisks?\b", line, re.IGNORECASE)
+
+
+def without_names(text: str, company: str) -> str:
+    """Leave out the company's own name, tickers and web addresses, which can contain "AI"."""
+    words = [re.escape(word) for word in name_words(company)]
+    # Case matters in part: "AI" alone as a company's name must not hide every "AI".
+    if len(words) > 1:
+        text = re.sub(rf"(?<!\w){r'[\s,]+'.join(words)}(?!\w)", " ", text, flags=re.IGNORECASE)
+    return ADDRESS.sub(" ", TICKER.sub(" ", text))
+
+
+def quote_problem(quote: str, page: str, company: str) -> str:
+    """Return why a quote that is on its page can't be used, as a fixed text, or nothing."""
+    if not LINK_WORD.search(without_names(quote, company)):
+        return "it names AI only in a name or ticker, or not at all"
+    if not verify.has_quote(quote, without_boilerplate(page)):
+        return "it is from risk factors or forward-looking statements"
+    return ""
+
+
+def mentions_ai(pages: Iterable[PageText], company: str) -> bool:
+    return any(
+        AI_WORD.search(without_names(without_boilerplate(text), company)) for _, text in pages
+    )
+
+
+def trim_pages(pages: Iterable[PageText], size_text: str, company: str) -> list[PageText]:
+    """Return the parts worth reading: around the layoff's size, and each sentence about AI.
+
+    Risk factors and forward-looking statements are left out, so Claude can't quote them.
+    """
+    pages = [(url, without_boilerplate(text)) for url, text in pages]
     kept: list[PageText] = []
     left = config.EVIDENCE_MAX_TEXT
     # The page that gives the size comes first.
@@ -119,7 +195,8 @@ def trim_pages(pages: Iterable[PageText], size_text: str) -> list[PageText]:
             break
         if len(text) > left:
             part = excerpt(text, size_text, left * 2 // 3)
-            lines = [line for line in text.splitlines() if AI_WORD.search(line)]
+            lines = [line for line in text.splitlines()
+                     if AI_WORD.search(without_names(line, company))]
             text = "\n".join([part, *(line for line in lines if line not in part)])[:left]
         kept.append((url, text))
         left -= len(text)

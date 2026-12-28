@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from src import config, evidence, match, second_check, verify
+from src import config, evidence, limits, match, second_check, verify
 
 AI_QUOTE = "AI agents will do the work at Zanzibarium"
 QUOTE = "Our people are the heart of Zanzibarium"
@@ -36,7 +36,7 @@ def verified(item: match.Statement, **changes: Any) -> verify.Verification:
         "final_url": item.url,
         "checked_at": datetime.now(UTC),
         "has_statement_date": True,
-        "text": "The page.",
+        "text": f"The page.\n{item.quote}",
     }
     return verify.Verification(item, **(values | changes))
 
@@ -84,7 +84,9 @@ class FakeClaude:
         fake = self
 
         class FakeMatcher:
-            def __init__(self, max_dollars: Decimal = config.MATCH_MAX_DOLLARS_PER_RUN) -> None:
+            def __init__(self, max_dollars: Decimal | None = None) -> None:
+                if max_dollars is None:
+                    max_dollars = limits.load().match_max_dollars_per_run
                 fake.caps.append({"max_dollars": max_dollars})
                 self.max_dollars = max_dollars
                 self.spent = Decimal(0)

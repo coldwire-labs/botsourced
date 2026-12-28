@@ -1,4 +1,4 @@
-# The Cloudflare Worker that starts this repo's workflows. See "Schedules" in docs/SETUP.md.
+# The Cloudflare Worker that starts this repo's workflows.
 name = "botsourced-scheduler"
 main = "worker.mjs"
 compatibility_date = "2026-12-01"

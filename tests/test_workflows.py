@@ -17,7 +17,7 @@ CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
 TEST = "discovery-test.yml"
 CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)
 SCHEDULER = Path("scheduler")
-# What the scheduler starts, in New York time, as in docs/SETUP.md.
+# What the scheduler starts, in New York time.
 SLOTS = [
     ("04:45", "pipeline.yml", ""),
     ("17:45", "pipeline.yml", ""),
@@ -38,6 +38,8 @@ def test_security_rules(name: str) -> None:
     assert "ANTHROPIC_API_KEY" not in text
     # GitHub hides secrets in logs, but not variables, and this repo's logs are public.
     assert not re.search(r"\bvars\b", text)
+    caps = "          LIMITS: ${{ secrets.LIMITS }} # The caps. The run refuses to start without them.\n"
+    assert text.count(caps) == text.count("LIMITS") // 2 == (name != "commit.yml")
     assert "\npermissions:\n  contents: read\n" in text
     for action in re.findall(r"uses: (.+)", text):
         pinned = re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+", action)

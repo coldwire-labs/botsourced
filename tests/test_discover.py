@@ -333,10 +333,11 @@ def test_the_number_left_on_the_page_must_be_large_enough() -> None:
     assert "discovery: the number on the page is under the size limit" in result.reasons
 
 
-def test_limits_and_unknown_dates_are_flagged() -> None:
+def test_limits_are_kept_and_unknown_dates_are_flagged() -> None:
     page = "<p>Acme Rockets may cut up to 1,200 jobs.</p>"
-    notes = "\n".join(only(run(answer(layoff()), {COMPANY_URL: page})).notes)
-    assert "a range or an upper limit" in notes
+    found = only(run(answer(layoff()), {COMPANY_URL: page}))
+    notes = "\n".join(found.notes)
+    assert (found.employees, found.employees_limit) == (1200, "up to")
     assert "It was not found on the page" in notes
     assert '"Acme Rockets may cut up to 1,200 jobs."' in notes
 
@@ -473,10 +474,10 @@ def test_a_failed_search_is_a_failure() -> None:
     ("error", "dollars"),
     [
         # The other request still runs.
-        (timeout_error(), config.MATCH_REQUEST_DOLLARS + Decimal("0.0245")),
+        (timeout_error(), Decimal("0.04") + Decimal("0.0245")),
         (
             status_error(anthropic.InternalServerError, 500),
-            config.MATCH_REQUEST_DOLLARS + Decimal("0.0245"),
+            Decimal("0.04") + Decimal("0.0245"),
         ),
         (status_error(anthropic.BadRequestError, 400), Decimal(0)),
     ],
@@ -533,7 +534,7 @@ class Two:
         *more: Any,
         pages: dict[str, Any] | None = None,
         sec: FakeSec | None = None,
-        max_dollars: Decimal = config.MATCH_MAX_DOLLARS_PER_RUN,
+        max_dollars: Decimal | None = None,
         **options: Any,
     ) -> None:
         self.client = FakeClient(first, second, *more)
