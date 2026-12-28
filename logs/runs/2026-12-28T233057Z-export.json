@@ -1,0 +1,16 @@
+{
+  "job": "export",
+  "started_at": "2026-12-28T23:30:57Z",
+  "finished_at": "2026-12-28T23:30:59Z",
+  "exit_code": 0,
+  "errors": [],
+  "warnings": [
+    "70638f12a77e132c625ef00600063bd0 was edited in Airtable after it was published (% of Workforce Limit). The published row was not changed",
+    "ad6b21b2342abd617235dfa65df0d238 was edited in Airtable after it was published (Employees Cut Limit). The published row was not changed"
+  ],
+  "airtable_calls": 1,
+  "added": [],
+  "withdrawn": [],
+  "rejections": [],
+  "row_count": 20
+}
