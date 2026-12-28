@@ -87,6 +87,9 @@ DISCOVERY_MAX_SEARCHES = 4
 CONFIRM_MAX_SEARCHES_PER_RUN = 2
 CONFIRM_RESERVE_DOLLARS = Decimal("0.02")
 DISCOVERY_TIMEOUT_SECONDS = 180
+# For each of the two discovery requests. Their thinking and their list of layoffs did not always
+# fit in CLAUDE_MAX_TOKENS.
+DISCOVERY_MAX_TOKENS = 16_000
 DISCOVERY_MIN_EMPLOYEES = 100
 DISCOVERY_MAX_LAYOFFS = 10
 # A limit on checking all the pages it found.
@@ -106,12 +109,16 @@ PRESS_WIRES = (
 COMPANY_STATEMENT_DOMAINS = (*PRESS_WIRES, SEC_DOMAIN)
 
 # The project's monthly spending limit for Claude. Every cap together must stay under it.
-CLAUDE_MAX_DOLLARS_PER_MONTH = Decimal("15.00")
+# Raised for the 2026 backfill. Put back to 3.50 and 15.00 on 2027-02-01, and the Console limit
+# to $15.
+CLAUDE_MAX_DOLLARS_PER_MONTH = Decimal("20.00")
 
 # The backfill, started by hand. Both modes share these caps, on top of the scheduled runs.
 BACKFILL_MAX_DOLLARS = Decimal("12.00")
 BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
-BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("3.50")
+# Raised for the 2026 backfill. Put back to 3.50 and 15.00 on 2027-02-01, and the Console limit
+# to $15.
+BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("7.00")
 # Set to True to pause the weeks mode.
 BACKFILL_WEEKS_PAUSED = False
 # Weeks searched before this time are searched again. What they cost still counts. The run of
@@ -225,6 +232,9 @@ SEARCH_BLOCKED_OUTLETS = (
     "bbc.com",
     "dw.com",
     "economist.com",
+    # Left out for another reason: it answers HTTP 403 even to robots.txt, and its results are
+    # biotech layoffs with no link to AI (run of 2026-12-28).
+    "fiercebiotech.com",
     "ft.com",
     "latimes.com",
     "marketwatch.com",

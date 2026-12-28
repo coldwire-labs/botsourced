@@ -352,7 +352,8 @@ def build_request(
         tool = match.search_tool(searches, allowed=allowed)
     else:
         tool = match.search_tool(searches, blocked=config.LEAD_BLOCKED_DOMAINS)
-    return _request(system_prompt(focus, kind, searches), question, tool, answer_schema(kind))
+    request = _request(system_prompt(focus, kind, searches), question, tool, answer_schema(kind))
+    return request | {"max_tokens": config.DISCOVERY_MAX_TOKENS}
 
 
 def build_confirm_request(proposal: Proposal, unread: Iterable[str] = ()) -> dict[str, Any]:
@@ -364,9 +365,8 @@ def build_confirm_request(proposal: Proposal, unread: Iterable[str] = ()) -> dic
         "employees": proposal.employees,
         "workforce_percent": percent,
     }
-    # The others can't be in the results anyway, and the API may refuse a request that names one.
-    left_out = [site for site in config.SEARCHABLE_OUTLETS if site in unread]
-    tool = match.search_tool(1, blocked=(*config.LEAD_BLOCKED_DOMAINS, *left_out))
+    # Their pages came from Claude's search, so the API accepts a request that names them.
+    tool = match.search_tool(1, blocked=(*config.LEAD_BLOCKED_DOMAINS, *sorted(unread)))
     return _request(CONFIRM_PROMPT, question, tool, _object(CONFIRM_PROPERTIES))
 
 

@@ -57,7 +57,7 @@ def test_the_weeks_cover_a_year_without_gaps() -> None:
 def test_the_agreed_caps() -> None:
     assert config.BACKFILL_MAX_DOLLARS == 12
     assert config.BACKFILL_MAX_DOLLARS_PER_RUN == Decimal("0.50")
-    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("3.50")
+    assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == 7
     assert not config.BACKFILL_WEEKS_PAUSED
     assert config.AIRTABLE_MAX_REQUESTS_PER_MONTH == 900
 
@@ -65,8 +65,8 @@ def test_the_agreed_caps() -> None:
 def test_the_worst_month_stays_under_the_spending_limit() -> None:
     """62 pipeline runs in 31 days, and the seeds, each at their cap."""
     worst = 62 * config.MATCH_MAX_DOLLARS_PER_RUN + config.BACKFILL_MAX_DOLLARS_PER_MONTH
-    assert config.CLAUDE_MAX_DOLLARS_PER_MONTH == 15
-    assert worst == Decimal("14.66") < config.CLAUDE_MAX_DOLLARS_PER_MONTH
+    assert config.CLAUDE_MAX_DOLLARS_PER_MONTH == 20
+    assert worst == Decimal("18.16") < config.CLAUDE_MAX_DOLLARS_PER_MONTH
 
 
 @pytest.mark.parametrize(
@@ -74,8 +74,8 @@ def test_the_worst_month_stays_under_the_spending_limit() -> None:
     [
         ("0", "0", "0.50"),
         ("0.2626", "0.2626", "0.50"),
-        ("3.30", "3.30", "0.20"),
-        ("3.55", "3.55", "-0.05"),
+        ("6.80", "6.80", "0.20"),
+        ("7.05", "7.05", "-0.05"),
         ("11.90", "0", "0.10"),
         ("12.05", "0", "-0.05"),
     ],
@@ -493,7 +493,7 @@ def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
 @pytest.mark.parametrize(
     ("before", "error"),
     [
-        ({"dollars": "3.4500"}, "spending cap"),
+        ({"dollars": "6.9500"}, "spending cap"),
         ({"airtable_calls": 890}, "monthly Airtable limit"),
     ],
 )

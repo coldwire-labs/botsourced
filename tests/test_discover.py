@@ -120,6 +120,7 @@ def test_request_has_the_agreed_limits(kind: str) -> None:
     request = discover.build_request(discover.earliest_day(TODAY), TODAY, kind=kind)
     (tool,) = request["tools"]
     assert tool["max_uses"] == 2
+    assert request["max_tokens"] == 16_000
     if kind == discover.LISTED:
         assert "blocked_domains" not in tool
         allowed = set(tool["allowed_domains"])
@@ -689,6 +690,7 @@ def test_a_paid_search_comes_last(urls: tuple[str | None, str | None], name: str
     assert (counts[name], counts["confirmation_searches"]) == (1, 1)
     request = two.client.requests[2]
     assert request["tools"][0]["max_uses"] == 1
+    assert request["max_tokens"] == config.CLAUDE_MAX_TOKENS == 8_000
     assert json.loads(request["messages"][0]["content"]) == {
         "company": "Acme Rockets",
         "announced_on": "2026-12-21",
@@ -840,13 +842,14 @@ def test_a_robots_refusal_is_replaced_but_a_page_that_was_read_is_not() -> None:
 
 
 def test_outlets_that_turned_us_away_are_left_out_of_later_searches() -> None:
-    """One that blocks Claude's search too must not be named, as the API may refuse that."""
-    layoffs = [UNREAD | {"company": "Beta Boats"}, UNREAD | {"news_url": NEWS_URL}]
-    urls = search_block(CNBC_URL, NEWS_URL)
+    """Also one that is not in the first discovery request, but that the other one can find."""
+    fierce = "https://www.fiercebiotech.com/acme"
+    layoffs = [UNREAD | {"company": "Beta Boats"}, UNREAD | {"news_url": fierce}]
+    urls = search_block(CNBC_URL, fierce)
     two = Two(answer(*layoffs, blocks=[urls]), answer(), confirmation(), confirmation())
     first, second = (request["tools"][0]["blocked_domains"] for request in two.client.requests[2:])
-    assert "cnbc.com" in first and first == second
-    assert "reuters.com" not in second and "fortune.com" not in second
+    assert "cnbc.com" in first and "fiercebiotech.com" not in first
+    assert second == [*first, "fiercebiotech.com"] and "fortune.com" not in second
 
 
 def test_replacements_and_leads_share_two_paid_searches() -> None:

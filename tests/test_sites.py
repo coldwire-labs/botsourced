@@ -56,7 +56,7 @@ def test_no_outlet_is_also_forbidden() -> None:
 
 def test_the_lists_for_the_discovery_requests_fit_together() -> None:
     listed, blocked = set(config.MAJOR_OUTLETS), set(config.SEARCH_BLOCKED_OUTLETS)
-    assert len(blocked) == 17 and blocked < listed
+    assert len(blocked) == 18 and blocked < listed
     assert set(config.SEARCHABLE_OUTLETS) == listed - blocked and len(listed) == 39
     never = {*config.LEAD_BLOCKED_DOMAINS, *config.NO_FETCH_DOMAINS, *config.MATCH_BLOCKED_DOMAINS}
     assert not never & (listed | set(config.COMPANY_STATEMENT_DOMAINS))
