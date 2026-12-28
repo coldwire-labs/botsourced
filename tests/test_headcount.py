@@ -177,6 +177,50 @@ def test_other_ways_to_give_a_share(text: str, fraction: float | None) -> None:
     assert (size.workforce_fraction if size else None) == fraction
 
 
+@pytest.mark.parametrize(
+    ("text", "fraction"),
+    [
+        ("The Company will eliminate approximately 15% of positions.", 0.15),
+        ("The plan will reduce approximately 15% of its positions.", 0.15),
+        ("We are cutting about 12.5% of roles.", 0.125),
+        ("The plan is a reduction of 8% of total headcount.", 0.08),
+        ("The Company laid off 10 percent of employees.", 0.1),
+        ("About 9% of staff will be laid off.", 0.09),
+        ("It will eliminate 15% of positions across the company.", 0.15),
+        ("It will cut 10% of its jobs.", 0.1),
+        (
+            "This plan involves the elimination of approximately 15% of positions across the "
+            "Company.",
+            0.15,
+        ),
+    ],
+)
+def test_a_share_of_positions_is_read(text: str, fraction: float) -> None:
+    size = read_headcount(text)
+    assert size and (size.employees, size.workforce_fraction) == (None, fraction)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # No reduction verb, or only in another sentence.
+        "The restructuring will affect approximately 15% of positions.",
+        "The Company will cut costs. The restructuring will affect 15% of positions.",
+        # A share of one team, place or kind of position.
+        "The Company will eliminate 15% of positions in its sales division.",
+        "It will cut 10% of its jobs in Ohio.",
+        "The Company will eliminate 15% of sales positions.",
+        "The Company will eliminate 15% of open positions.",
+        # Not one clear number.
+        "The Company will eliminate up to 15% of positions.",
+        "The Company will eliminate 10% to 15% of positions.",
+        "It will eliminate 15% of positions and reduce its workforce by 12%.",
+    ],
+)
+def test_other_shares_of_positions_are_refused(text: str) -> None:
+    assert read_headcount(text) is None
+
+
 # --- New layoffs in filings of any kind ---
 
 FILED = date(2026, 12, 9)

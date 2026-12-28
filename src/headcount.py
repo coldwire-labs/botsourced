@@ -69,6 +69,20 @@ PERCENTS = (
     ),
 )
 
+# "15% of positions", without a word such as workforce. It counts only in a sentence with one of
+# the verbs in REDUCES, and not as a share of one place or team ("15% of positions in Ohio").
+PERCENT_OF_JOBS = re.compile(
+    rf"{PERCENT_NUMBER} of (?:{OWNER} )?{ADJECTIVE}"
+    r"(?:positions|roles|jobs|headcount|employees|staff)\b"
+    r"(?! (?:in|at|within|across|from|for|on)\b(?! (?:the company\b|fiscal\b|20[0-9]{2}\b)))",
+    re.IGNORECASE,
+)
+REDUCES = re.compile(
+    r"\b(?:reduc(?:e[sd]?|ing|tions?)|cut(?:s|ting)?|eliminat(?:e[sd]?|ing|ions?)"
+    r"|lay(?:s|ing)?[ -]?offs?|laid[ -]off)\b",
+    re.IGNORECASE,
+)
+
 # What can come just before a number.
 ABOUT = re.compile(
     r"(?:\b(?:approximately|about|roughly|around|nearly|an estimated|some|over|more than"
@@ -172,7 +186,8 @@ def read_headcount(text: str) -> Headcount | None:
         for match in COUNT.finditer(sentence):
             if _is_count(match):
                 counts.setdefault(_read_count(match), sentence)
-        for pattern in PERCENTS:
+        patterns = (*PERCENTS, PERCENT_OF_JOBS) if REDUCES.search(sentence) else PERCENTS
+        for pattern in patterns:
             for match in pattern.finditer(sentence):
                 percents.setdefault(_read_percent(match), sentence)
     employees = _only(counts)
