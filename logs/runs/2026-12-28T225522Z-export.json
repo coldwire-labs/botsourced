@@ -1,0 +1,29 @@
+{
+  "job": "export",
+  "started_at": "2026-12-28T22:55:22Z",
+  "finished_at": "2026-12-28T22:55:22Z",
+  "exit_code": 0,
+  "errors": [],
+  "warnings": [],
+  "airtable_calls": 1,
+  "added": [
+    "619445989792bdb2b5a332a4f1ee65c1",
+    "70638f12a77e132c625ef00600063bd0",
+    "9a675871ad10bd63b23c1c30fe0f6bdd",
+    "be1443db790bf11bbf2987106675df5b",
+    "3cec432d9a4285e9ff8234fef2c9ad9c",
+    "ad6b21b2342abd617235dfa65df0d238",
+    "635fb98ab93ba8fe7a6c97bfe8e81b69",
+    "dfebe3f000c91fdc0d01e7f82ff7269a",
+    "a1649e6c3f1c9e55569a7ad96a919948",
+    "b1186d1dfb3007391454a27b5464cd0d",
+    "d766852c967fb68524e2e55f245c13de",
+    "6bccea2362af9ac3b38137e5dffd3c87",
+    "afc0f21fdebcad6aebe17e765f54051a",
+    "ba524515d5a94c3f845d39b582823b17",
+    "9acf6a883899b40e74684860819255aa"
+  ],
+  "withdrawn": [],
+  "rejections": [],
+  "row_count": 20
+}
