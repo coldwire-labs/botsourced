@@ -1,4 +1,5 @@
-# Checks the layoffs that a maintainer listed in Airtable, for review. Started by hand only, with caps of its own.
+# Checks the layoffs that a maintainer listed in Airtable, or searches past weeks for more.
+# Started by hand only, with caps of its own.
 # Never add an input for a company name: this repo's logs show every value a step is given.
 name: Backfill
 
@@ -6,10 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: seeds reads the Seeds table in Airtable. The weeks mode is paused.
+        description: seeds reads the Seeds table in Airtable. weeks searches up to 4 past weeks.
         type: choice
         options:
           - seeds
+          - weeks
         default: seeds
 
 permissions:

@@ -111,9 +111,11 @@ CLAUDE_MAX_DOLLARS_PER_MONTH = Decimal("15.00")
 BACKFILL_MAX_DOLLARS = Decimal("12.00")
 BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
 BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("3.50")
-# The weeks mode is paused. The weeks already searched used the old entry rule, so they would
-# have to be searched again.
-BACKFILL_WEEKS_PAUSED = True
+# Set to True to pause the weeks mode.
+BACKFILL_WEEKS_PAUSED = False
+# Weeks searched before this day (UTC) used the old entry rule, so they are searched again. What
+# they cost still counts.
+BACKFILL_WEEKS_SINCE = date(2026, 12, 24)
 BACKFILL_MAX_COMPANIES_PER_RUN = 10
 BACKFILL_MAX_WEEKS_PER_RUN = 4
 BACKFILL_MAX_TRIES_PER_WEEK = 2

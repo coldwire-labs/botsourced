@@ -1,7 +1,7 @@
 """Rules for the backfill: which weeks are left, what may be spent, and hand-made seeds.
 
 src/run.py runs the job. It has two modes: "weeks" searches one past week at a time for layoffs,
-and is paused (see config.py). "seeds" reads layoffs that a maintainer listed in Airtable's
+and can be paused in config.py. "seeds" reads layoffs that a maintainer listed in Airtable's
 Seeds table.
 
 The run logs are the memory. Each backfill log lists the weeks it searched and what it spent, so
@@ -94,7 +94,10 @@ class Seed:
 
 
 def read_history(logs: Path, now: datetime) -> History:
-    """Read every run log. Months are in UTC, as for Airtable's own limit."""
+    """Read every run log. Months are in UTC, as for Airtable's own limit.
+
+    Weeks searched under the old entry rule don't count as searched, but their cost counts.
+    """
     total = month = Decimal(0)
     calls = 0
     tries: Counter[date] = Counter()
@@ -112,6 +115,8 @@ def read_history(logs: Path, now: datetime) -> History:
             dollars = Decimal(log["dollars"])
             total += dollars
             month += dollars if is_this_month else 0
+            if started.date() < config.BACKFILL_WEEKS_SINCE:
+                continue
             tries.update(map(date.fromisoformat, log["weeks_searched"]))
             done.update(map(date.fromisoformat, log["weeks_done"]))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:

@@ -58,7 +58,7 @@ def test_the_agreed_caps() -> None:
     assert config.BACKFILL_MAX_DOLLARS == 12
     assert config.BACKFILL_MAX_DOLLARS_PER_RUN == Decimal("0.50")
     assert config.BACKFILL_MAX_DOLLARS_PER_MONTH == Decimal("3.50")
-    assert config.BACKFILL_WEEKS_PAUSED
+    assert not config.BACKFILL_WEEKS_PAUSED
     assert config.AIRTABLE_MAX_REQUESTS_PER_MONTH == 900
 
 
@@ -371,19 +371,55 @@ def layoff(company: str, day: str, employees: int = 500) -> discover.Discovery:
     )
 
 
-def test_the_weeks_mode_is_paused(world: World) -> None:
+def test_the_weeks_mode_can_be_paused(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "BACKFILL_WEEKS_PAUSED", True)
     log = world.go()
     assert log["errors"] == ["backfill_refused: the weeks mode is paused"]
     assert world.weeks == world.claude.caps == world.airtable.requests == []
 
 
-@pytest.fixture
-def resumed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The weeks mode as it would work if a maintainer turned it on again."""
-    monkeypatch.setattr(config, "BACKFILL_WEEKS_PAUSED", False)
+OLD_RULE = datetime(2026, 12, 23, 22, 37, tzinfo=UTC)
 
 
-@pytest.mark.usefixtures("resumed")
+def test_weeks_searched_under_the_old_rule_are_searched_again(world: World) -> None:
+    """Only their weeks are forgotten. What they cost and the Airtable calls still count."""
+    old = {"weeks_searched": NEWEST[:4], "weeks_done": NEWEST[:4], "dollars": "0.2626"}
+    write_log(world.logs, OLD_RULE, **old, airtable_calls=3)
+    history = backfill.read_history(world.logs, NOW)
+    assert (history.total_dollars, history.month_dollars) == (Decimal("0.2626"),) * 2
+    assert history.month_calls == 3
+    assert not history.done and not history.tries
+    assert len(backfill.weeks_left(history)) == 52
+    log = world.go()
+    assert log["weeks_searched"] == log["weeks_done"] == NEWEST[:4]
+    # From now on they are done.
+    after = backfill.read_history(world.logs, NOW + timedelta(hours=1))
+    assert backfill.weeks_left(after)[0].start.isoformat() == NEWEST[4]
+
+
+def test_the_real_log_of_the_old_rule_leaves_its_weeks_to_search(tmp_path: Path) -> None:
+    name = "2026-12-23T223722Z-backfill.json"
+    (tmp_path / name).write_bytes((run.LOGS_PATH / name).read_bytes())
+    history = backfill.read_history(tmp_path, NOW)
+    assert len(backfill.weeks_left(history)) == 52
+    assert history.total_dollars == Decimal("0.2626")
+
+
+def test_a_past_week_follows_the_current_entry_rule(world: World) -> None:
+    """No AI quote means no record. A record needs no people-first statement."""
+    world.found[NEWEST[0]] = [layoff("Acme Rockets", NEWEST[0]), layoff("Acme Boats", NEWEST[0])]
+    found = world.claude.ai
+    world.claude.ai = lambda event: None if event.company == "Acme Boats" else found(event)
+    world.claude.statement = lambda event: None
+    log = world.go()
+    (row,) = world.rows()
+    assert (row["Company"], row["Status"]) == ("Acme Rockets", "Pending")
+    assert row["AI Link"] and row["AI Quote"] and not row.get("Statement Quote")
+    counts = log["counts"]
+    assert counts["no_ai_quote"] == counts["verified"] == counts["second_check_confirmed"] == 1
+    assert log["weeks_done"] == NEWEST[:4]
+
+
 def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> None:
     world.found[NEWEST[1]] = [layoff("Acme Rockets", NEWEST[1])]
     log = world.go()
@@ -403,7 +439,6 @@ def test_weeks_become_pending_records_and_the_next_run_goes_on(world: World) -> 
     assert world.weeks[0] == NEWEST[4]
 
 
-@pytest.mark.usefixtures("resumed")
 def test_many_leads_stop_the_run_from_searching_more_weeks(world: World) -> None:
     world.found[NEWEST[0]] = [layoff(f"Acme {n}", NEWEST[0]) for n in range(8)]
     log = world.go()
@@ -412,7 +447,6 @@ def test_many_leads_stop_the_run_from_searching_more_weeks(world: World) -> None
     assert log["counts"]["created"] == 8
 
 
-@pytest.mark.usefixtures("resumed")
 def test_an_unfinished_week_is_tried_twice(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme One", NEWEST[0]), layoff("Acme Two", NEWEST[0], 400)]
     world.claude.cost = Decimal("0.25")  # Room for one of them.
@@ -425,7 +459,6 @@ def test_an_unfinished_week_is_tried_twice(world: World) -> None:
     assert second["weeks_done"][0] == NEWEST[0]
 
 
-@pytest.mark.usefixtures("resumed")
 def test_a_week_is_given_up_after_two_tries(world: World) -> None:
     bad = discover.DiscoveryResult(warnings=["discovery_invalid_answer"], dollars=Decimal("0.04"))
     world.found[NEWEST[0]] = bad
@@ -438,7 +471,6 @@ def test_a_week_is_given_up_after_two_tries(world: World) -> None:
     assert NEWEST[0] not in world.weeks
 
 
-@pytest.mark.usefixtures("resumed")
 def test_a_failed_search_stops_the_run_and_is_not_a_try(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme Rockets", NEWEST[0])]
     world.found[NEWEST[1]] = discover.DiscoveryResult(failure="APITimeoutError", dollars=Decimal(0))
@@ -448,7 +480,6 @@ def test_a_failed_search_stops_the_run_and_is_not_a_try(world: World) -> None:
     assert (log["exit_code"], log["counts"]["created"]) == (1, 1)
 
 
-@pytest.mark.usefixtures("resumed")
 def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
     world.found[NEWEST[0]] = [layoff("Acme Rockets", NEWEST[0])]
     world.airtable.faults = [http_error(403)] * 9
@@ -457,7 +488,6 @@ def test_nothing_is_marked_done_when_airtable_fails(world: World) -> None:
     assert world.seen_ids() == set()
 
 
-@pytest.mark.usefixtures("resumed")
 @pytest.mark.parametrize("mode", backfill.MODES)
 @pytest.mark.parametrize(
     ("before", "error"),
@@ -476,7 +506,6 @@ def test_limits_stop_a_run_before_it_does_anything(
     assert world.weeks == world.claude.caps == world.airtable.requests == []
 
 
-@pytest.mark.usefixtures("resumed")
 def test_finished_weeks_are_not_an_error(world: World) -> None:
     done = [week.start.isoformat() for week in backfill.all_weeks()]
     write_log(world.logs, NOW - timedelta(hours=1), weeks_searched=done, weeks_done=done)
@@ -485,7 +514,6 @@ def test_finished_weeks_are_not_an_error(world: World) -> None:
     assert log["warnings"] == ["backfill_finished: no weeks are left"]
 
 
-@pytest.mark.usefixtures("resumed")
 def test_a_damaged_log_stops_the_run(world: World) -> None:
     (world.logs / "x.json").write_text("{")
     report = run.Report(BACKFILL, NOW)
