@@ -285,10 +285,29 @@ def test_a_page_that_does_not_support_the_layoff_is_refused(page: Any, reason: s
 
 
 def test_pages_that_block_us_are_only_counted() -> None:
-    result = run(answer(layoff()), {})
+    """The log names a listed outlet, but never a company's own site."""
+    result = run(answer(layoff()), {}, sec=FakeSec(), is_paid=False)
     assert result.found == [] and result.failure == ""
     assert result.counts["discovery_unreachable"] == 1
-    assert result.reasons == {"discovery: HTTP 403": 2}
+    assert result.reasons == {
+        "discovery: HTTP 403": 1,
+        "discovery: reuters.com: HTTP 403": 1,
+        f"not replaced: {discover.NOT_CONFIRMED}": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "outlet"),
+    [
+        ("https://www.cnbc.com/2026/12/21/acme-rockets-layoffs.html", "cnbc.com"),
+        ("https://edition.cnn.com/acme", "cnn.com"),
+        ("https://notcnn.com/acme", ""),
+        ("https://www.acmerockets.com/news", ""),
+        ("https://www.prnewswire.com/acme", ""),
+    ],
+)
+def test_only_the_name_of_a_listed_outlet_is_given(url: str, outlet: str) -> None:
+    assert discover.outlet_of(url) == outlet
 
 
 @pytest.mark.parametrize(
@@ -737,6 +756,118 @@ def test_an_sec_failure_is_reported_and_not_repeated() -> None:
     two = Two(answer(), lead_answer(*leads), sec=sec, is_paid=False)
     assert two.result.sec_failure and len(sec.asked) == 1
     assert two.result.counts["discovery_unconfirmed"] == 2
+
+
+# --- Replacing a page that could not be read ---
+
+CNBC_URL = "https://www.cnbc.com/acme"
+FORTUNE_URL = "https://fortune.com/acme"
+WIRE_URL = "https://www.prnewswire.com/acme"
+UNREAD = LAYOFF | {"company_url": None, "news_url": CNBC_URL}
+UNREAD_NOTE = f"Not used, because HTTP 403: {CNBC_URL}"
+
+
+def unread_answer(*layoffs: Any) -> Any:
+    return answer(*(layoffs or (UNREAD,)), blocks=[search_block(CNBC_URL, FORTUNE_URL)])
+
+
+def test_a_filing_replaces_an_unreachable_page_for_free() -> None:
+    two = Two(unread_answer(), answer(), sec=FakeSec(filing()))
+    found = only(two.result)
+    assert (found.url, found.source) == (SEC_URL, "SEC 8-K")
+    assert found.notes[:2] == (
+        "The first page was unreachable. The Layoff URL is from an SEC filing instead.",
+        UNREAD_NOTE,
+    )
+    counts = two.result.counts
+    assert counts["replaced_sec"] == counts["discovery_leads"] == 1
+    assert counts["discovery_unreachable"] == counts["confirmation_searches"] == 0
+    assert len(two.client.requests) == 2
+    assert two.result.reasons == {"discovery: cnbc.com: HTTP 403": 1}
+
+
+@pytest.mark.parametrize(
+    ("given", "used", "kind"),
+    [
+        ((SEC_URL, FORTUNE_URL), SEC_URL, "sec"),
+        ((COMPANY_URL, FORTUNE_URL), COMPANY_URL, "company"),
+        ((WIRE_URL, FORTUNE_URL), WIRE_URL, "wire"),
+        ((None, FORTUNE_URL), FORTUNE_URL, "outlet"),
+        # Code decides the order, whichever fields Claude used.
+        ((WIRE_URL, COMPANY_URL), COMPANY_URL, "company"),
+        ((FORTUNE_URL, WIRE_URL), WIRE_URL, "wire"),
+    ],
+)
+def test_one_paid_search_replaces_an_unreachable_page(
+    given: tuple[str | None, str], used: str, kind: str
+) -> None:
+    pages = dict.fromkeys((SEC_URL, COMPANY_URL, WIRE_URL, FORTUNE_URL), TEXT)
+    two = Two(unread_answer(), answer(), confirmation(*given), pages=pages)
+    found = only(two.result)
+    assert found.url == used and two.pages.visited == [CNBC_URL, used]
+    assert discover.REPLACEMENTS[kind] in found.notes[0] and found.notes[1] == UNREAD_NOTE
+    assert (sites.NEWS_CHECK in found.notes) is (kind == "outlet")
+    counts = two.result.counts
+    assert (counts[f"replaced_{kind}"], counts["confirmation_searches"]) == (1, 1)
+    assert two.client.requests[2]["tools"][0]["max_uses"] == 1
+
+
+def test_a_replacement_gets_the_same_checks() -> None:
+    pages = {FORTUNE_URL: "<p>Acme Rockets will lay off staff.</p>"}
+    two = Two(unread_answer(), answer(), confirmation(None, FORTUNE_URL), pages=pages)
+    assert two.result.found == [] and two.result.counts["discovery_unreachable"] == 1
+    assert two.result.reasons[f"not replaced: {discover.NO_NUMBER}"] == 1
+
+
+def test_a_replacement_that_is_unreachable_too_is_the_end() -> None:
+    two = Two(unread_answer(), answer(), confirmation(None, FORTUNE_URL))
+    assert two.result.found == [] and len(two.client.requests) == 3
+    assert two.result.reasons == {
+        "discovery: cnbc.com: HTTP 403": 1,
+        "discovery: fortune.com: HTTP 403": 1,
+        f"not replaced: {discover.NOT_CONFIRMED}": 1,
+    }
+
+
+def test_a_robots_refusal_is_replaced_but_a_page_that_was_read_is_not() -> None:
+    refused = {CNBC_URL: verify.RefusedError(verify.ROBOTS_REFUSED), COMPANY_URL: TEXT}
+    two = Two(unread_answer(), answer(), confirmation(COMPANY_URL), pages=refused)
+    assert only(two.result).url == COMPANY_URL
+    assert two.result.reasons == {f"discovery: cnbc.com: {verify.ROBOTS_REFUSED}": 1}
+    read = {CNBC_URL: "<p>Acme Rockets will lay off staff.</p>"}
+    two = Two(unread_answer(), answer(), sec=FakeSec(filing()), pages=read)
+    assert two.result.found == [] and two.sec.asked == [] and len(two.client.requests) == 2
+
+
+def test_outlets_that_turned_us_away_are_left_out_of_later_searches() -> None:
+    """One that blocks Claude's search too must not be named, as the API may refuse that."""
+    layoffs = [UNREAD | {"company": "Beta Boats"}, UNREAD | {"news_url": NEWS_URL}]
+    urls = search_block(CNBC_URL, NEWS_URL)
+    two = Two(answer(*layoffs, blocks=[urls]), answer(), confirmation(), confirmation())
+    first, second = (request["tools"][0]["blocked_domains"] for request in two.client.requests[2:])
+    assert "cnbc.com" in first and first == second
+    assert "reuters.com" not in second and "fortune.com" not in second
+
+
+def test_replacements_and_leads_share_two_paid_searches() -> None:
+    layoffs = [UNREAD | {"company": f"{name} Boats"} for name in ("Beta", "Gamma")]
+    two = Two(unread_answer(*layoffs), lead_answer(), confirmation())
+    assert len(two.client.requests) == 4
+    assert two.result.counts["confirmation_searches"] == 2
+    assert two.result.reasons[f"unconfirmed: {discover.NO_BUDGET}"] == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"max_dollars": Decimal("0.06")}, discover.NO_BUDGET),
+        ({"is_paid": False}, discover.NOT_CONFIRMED),
+    ],
+)
+def test_a_replacement_stays_inside_the_caps(options: dict[str, Any], reason: str) -> None:
+    two = Two(unread_answer(), answer(), **options)
+    assert len(two.client.requests) == 2
+    assert two.result.reasons[f"not replaced: {reason}"] == 1
 
 
 def test_a_lead_on_the_blocklist_is_refused() -> None:

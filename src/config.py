@@ -82,7 +82,8 @@ EVIDENCE_MAX_TEXT = 12_000
 # The same rule applies to raising its cap. The searches are split evenly over two requests: one
 # for sites that can support an entry, and one for leads anywhere else.
 DISCOVERY_MAX_SEARCHES = 4
-# Paid searches for a page that confirms a lead, with one search each, and what each may cost.
+# Paid searches for a page that confirms a lead or replaces one that turned us away, with one
+# search each, and what each may cost.
 CONFIRM_MAX_SEARCHES_PER_RUN = 2
 CONFIRM_RESERVE_DOLLARS = Decimal("0.02")
 DISCOVERY_TIMEOUT_SECONDS = 180
@@ -114,9 +115,9 @@ BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("3.50")
 # Set to True to pause the weeks mode.
 BACKFILL_WEEKS_PAUSED = False
 # Weeks searched before this time are searched again. What they cost still counts. The run of
-# December 23 used the old entry rule. The one of December 28 lost layoffs, because it could not
-# read the robots.txt of some news outlets.
-BACKFILL_WEEKS_SINCE = datetime(2026, 12, 28, 18, 30, tzinfo=UTC)
+# December 23 used the old entry rule. The two of December 28 lost layoffs, because news outlets
+# turned our client away and no other page was looked for.
+BACKFILL_WEEKS_SINCE = datetime(2026, 12, 28, 18, 45, tzinfo=UTC)
 BACKFILL_MAX_COMPANIES_PER_RUN = 10
 BACKFILL_MAX_WEEKS_PER_RUN = 4
 BACKFILL_MAX_TRIES_PER_WEEK = 2

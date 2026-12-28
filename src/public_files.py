@@ -108,6 +108,11 @@ DISCOVERY_COUNTS = (
     "confirmed_company",
     "confirmed_outlet",
     "confirmation_searches",
+    # Layoffs whose page could not be read, by the kind of page that replaced it.
+    "replaced_sec",
+    "replaced_company",
+    "replaced_wire",
+    "replaced_outlet",
     "discovery_leads",
 )
 # Every number in a pipeline log's "counts". The same rule applies.

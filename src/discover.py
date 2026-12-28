@@ -7,7 +7,8 @@ for leads.
 Claude's answer is a lead, not evidence. Code then keeps a layoff only if a page that sites.py
 allows has the company's name and the number, in a sentence about job cuts. A page on any other
 news site is never opened: an SEC filing, the company's own page or a listed outlet must confirm
-the layoff.
+the layoff. If none of a layoff's own pages can be read, such as when a site turns us away, another
+page is looked for in the same places.
 
 Web pages and the model's answer are untrusted. Each URL must be one that the search returned.
 A layoff that fails a check is dropped, never fixed.
@@ -161,6 +162,8 @@ Rules:
 investor relations page, a press release or a filing. Use null if you found none.
 - news_url is an article about the layoff by one of these news organizations: \
 {", ".join(config.MAJOR_OUTLETS)}. Use null if you found none.
+- If several pages fit company_url, prefer an SEC filing, then the company's own website, then a \
+press release on a wire.
 - Every URL is copied exactly from a search result. Never use another news site, social media, a \
 layoff tracker, an aggregator, a forum or a blog.
 - Check that it is the same company and the same layoff, not an earlier one.
@@ -207,6 +210,13 @@ SITE_REFUSED = "not accessible to our user agent"
 NOT_CONFIRMED = "no SEC filing or allowed page found"
 NO_NUMBER = "the page found does not give the number"
 NO_BUDGET = "no budget left to search"
+# The kinds of page that can replace one that could not be read, the one to prefer first.
+REPLACEMENTS = {
+    "sec": "an SEC filing",
+    "company": "the company's own site",
+    "wire": "a press wire",
+    "outlet": "another listed outlet",
+}
 # Starts the reviewer's note about a lead.
 LEAD_NOTE = "Lead from a news site that was not read and is not evidence:"
 
@@ -307,6 +317,8 @@ class Checker:
     searches_left: int
     # Whether this run makes paid searches at all. The discovery test doesn't.
     is_paid: bool
+    # Listed outlets with a page that could not be read. Later paid searches leave them out.
+    unread: set[str] = field(default_factory=set)
 
 
 # --- Asking ---
@@ -343,8 +355,8 @@ def build_request(
     return _request(system_prompt(focus, kind, searches), question, tool, answer_schema(kind))
 
 
-def build_confirm_request(proposal: Proposal) -> dict[str, Any]:
-    """Return the arguments for one request that looks for a page to confirm a lead."""
+def build_confirm_request(proposal: Proposal, unread: Iterable[str] = ()) -> dict[str, Any]:
+    """Return the arguments for one request that looks for a page we can read about a layoff."""
     percent = proposal.workforce_fraction and round(proposal.workforce_fraction * 100, 2)
     question = {
         "company": proposal.company,
@@ -352,7 +364,9 @@ def build_confirm_request(proposal: Proposal) -> dict[str, Any]:
         "employees": proposal.employees,
         "workforce_percent": percent,
     }
-    tool = match.search_tool(1, blocked=config.LEAD_BLOCKED_DOMAINS)
+    # The others can't be in the results anyway, and the API may refuse a request that names one.
+    left_out = [site for site in config.SEARCHABLE_OUTLETS if site in unread]
+    tool = match.search_tool(1, blocked=(*config.LEAD_BLOCKED_DOMAINS, *left_out))
     return _request(CONFIRM_PROMPT, question, tool, _object(CONFIRM_PROPERTIES))
 
 
@@ -400,6 +414,21 @@ def kind_of_site(url: str) -> str:
         if on_domain(host, domains):
             return name
     return "results_other"
+
+
+def outlet_of(url: str) -> str:
+    """Return the listed outlet that a page is on, as written in config.py, or an empty text.
+
+    Only these names may go in the public log. Any other site can be the company's own.
+    """
+    host = parse_url(url)[1]
+    return next((site for site in config.MAJOR_OUTLETS if on_domain(host, (site,))), "")
+
+
+def replacement_kind(url: str) -> str:
+    """Return the key in REPLACEMENTS for a page that sites.py allows."""
+    kinds = {"results_sec": "sec", "results_wire": "wire", "results_listed": "outlet"}
+    return kinds.get(kind_of_site(url), "company")
 
 
 def read_response(response: Any) -> tuple[list[Any], Any, set[str]]:
@@ -821,6 +850,8 @@ def _check_proposal(proposal: Proposal, checker: Checker) -> None:
     """Use the first page that supports the layoff. The company's own page is tried first."""
     result = checker.result
     found, problems = _try_pages(proposal, proposal.urls, checker)
+    if not found and not any(isinstance(problem, PageProblem) for problem in problems):
+        found = _replace_page(proposal, problems, checker)
     if found:
         result.found.append(found)
         result.outcomes.append(Outcome(proposal.company))
@@ -842,6 +873,8 @@ def _try_pages(
             found = check_page(proposal, checker.pages.get(url), url)
         except (PageProblem, verify.RefusedError, verify.UnreachableError) as error:
             problems.append(error)
+            if not isinstance(error, PageProblem) and (outlet := outlet_of(url)):
+                checker.unread.add(outlet)
             checker.result.details.append(f"discovery: {proposal.company}, {url}: {error}")
             continue
         if is_sec_page(url):
@@ -852,9 +885,37 @@ def _try_pages(
         ]
         others += [f"Also reported here, not checked: {u}" for u in urls[number + 1 :]]
         return replace(found, notes=(*found.notes, *others)), problems
-    for problem in problems:
-        checker.result.reasons[f"discovery: {problem}"] += 1
+    for url, problem in zip(urls, problems, strict=True):
+        outlet = "" if isinstance(problem, PageProblem) else outlet_of(url)
+        checker.result.reasons[f"discovery: {outlet and f'{outlet}: '}{problem}"] += 1
     return None, problems
+
+
+def _replace_page(
+    proposal: Proposal, problems: list[Exception], checker: Checker
+) -> Discovery | None:
+    """Look for another page about a layoff whose own pages could not be read.
+
+    A site that turned us away is left alone. The company's SEC filings are free, so they come
+    before the paid search.
+    """
+    result = checker.result
+    found, reason = _find_filing(proposal, checker), ""
+    if not found:
+        found, _, reason = _search_again(proposal, checker)
+    if not found:
+        result.reasons[f"not replaced: {reason}"] += 1
+        return None
+    kind = replacement_kind(found.url)
+    result.counts[f"replaced_{kind}"] += 1
+    notes = [
+        f"The first page was unreachable. The Layoff URL is from {REPLACEMENTS[kind]} instead.",
+        *(
+            f"Not used, because {problem}: {url}"
+            for url, problem in zip(proposal.urls, problems, strict=True)
+        ),
+    ]
+    return replace(found, notes=(*notes, *found.notes))
 
 
 def _form_of(url: str, checker: Checker) -> str:
@@ -880,15 +941,9 @@ def _confirm(proposal: Proposal, checker: Checker) -> None:
     found = _find_filing(proposal, checker)
     if not found:
         found, problems = _try_pages(proposal, proposal.urls, checker)
-    if not found and checker.is_paid:
-        has_room = checker.matcher.has_room(config.CONFIRM_RESERVE_DOLLARS)
-        if checker.searches_left > 0 and has_room:
-            checker.searches_left -= 1
-            urls = [url for url in _search_pages(proposal, checker) if url not in proposal.urls]
-            found, more = _try_pages(proposal, urls, checker)
-            problems += more
-        else:
-            reason = NO_BUDGET
+    if not found:
+        found, more, reason = _search_again(proposal, checker)
+        problems += more
     if not found:
         if any(isinstance(problem, NumberProblem) for problem in problems):
             reason = NO_NUMBER
@@ -920,12 +975,30 @@ def _find_filing(proposal: Proposal, checker: Checker) -> Discovery | None:
     return None
 
 
+def _search_again(
+    proposal: Proposal, checker: Checker
+) -> tuple[Discovery | None, list[Exception], str]:
+    """Make one paid search, if the caps allow it, and check the pages that it gives.
+
+    Returns the layoff, or what was wrong with each page and a reason for the log.
+    """
+    if not checker.is_paid:
+        return None, [], NOT_CONFIRMED
+    if checker.searches_left <= 0 or not checker.matcher.has_room(config.CONFIRM_RESERVE_DOLLARS):
+        return None, [], NO_BUDGET
+    checker.searches_left -= 1
+    urls = [url for url in _search_pages(proposal, checker) if url not in proposal.urls]
+    found, problems = _try_pages(proposal, urls, checker)
+    has_no_number = any(isinstance(problem, NumberProblem) for problem in problems)
+    return found, problems, NO_NUMBER if has_no_number else NOT_CONFIRMED
+
+
 def _search_pages(proposal: Proposal, checker: Checker) -> list[str]:
-    """Make one paid search. Return the pages that can support an entry, the company's first."""
+    """Make one paid search. Return the pages that can support an entry, best first."""
     result = checker.result
     result.counts["confirmation_searches"] += 1
     try:
-        response = _send(checker.matcher, build_confirm_request(proposal), result)
+        response = _send(checker.matcher, build_confirm_request(proposal, checker.unread), result)
         answer = json.loads(match.answer_text(response))
         found, errors = match.read_searches(response.content)
         if not isinstance(answer, dict) or answer.keys() != CONFIRM_PROPERTIES.keys():
@@ -944,4 +1017,5 @@ def _search_pages(proposal: Proposal, checker: Checker) -> list[str]:
         reason = str(error) if is_ours else "answer is not JSON"
         result.reasons[f"confirmation: {reason}"] += 1
         return []
-    return [url for url in urls if sites.source_of(url, proposal.company)]
+    allowed = [url for url in urls if sites.source_of(url, proposal.company)]
+    return sorted(allowed, key=lambda url: [*REPLACEMENTS].index(replacement_kind(url)))

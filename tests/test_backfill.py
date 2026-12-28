@@ -397,12 +397,13 @@ def test_weeks_searched_before_the_cutoff_are_searched_again(world: World) -> No
     assert backfill.weeks_left(after)[0].start.isoformat() == NEWEST[4]
 
 
-def test_the_two_real_logs_before_the_cutoff_leave_every_week_to_search(tmp_path: Path) -> None:
-    for name in ("2026-12-23T223722Z-backfill.json", "2026-12-28T182446Z-backfill.json"):
+def test_the_real_logs_before_the_cutoff_leave_every_week_to_search(tmp_path: Path) -> None:
+    for started in ("2026-12-23T223722Z", "2026-12-28T182446Z", "2026-12-28T183809Z"):
+        name = f"{started}-backfill.json"
         (tmp_path / name).write_bytes((run.LOGS_PATH / name).read_bytes())
     history = backfill.read_history(tmp_path, NOW)
     assert len(backfill.weeks_left(history)) == 52
-    assert history.total_dollars == Decimal("0.2626") + Decimal("0.3326")
+    assert history.total_dollars == Decimal("0.2626") + Decimal("0.3326") + Decimal("0.2082")
 
 
 def test_a_past_week_follows_the_current_entry_rule(world: World) -> None:
