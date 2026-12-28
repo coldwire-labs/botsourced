@@ -96,7 +96,7 @@ class Seed:
 def read_history(logs: Path, now: datetime) -> History:
     """Read every run log. Months are in UTC, as for Airtable's own limit.
 
-    Weeks searched under the old entry rule don't count as searched, but their cost counts.
+    Weeks searched before BACKFILL_WEEKS_SINCE don't count as searched, but their cost counts.
     """
     total = month = Decimal(0)
     calls = 0
@@ -106,6 +106,7 @@ def read_history(logs: Path, now: datetime) -> History:
         try:
             log = json.loads(path.read_bytes())
             started = datetime.strptime(log["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+            started = started.replace(tzinfo=UTC)
             is_this_month = (started.year, started.month) == (now.year, now.month)
             if type(log["airtable_calls"]) is not int:
                 raise TypeError
@@ -115,7 +116,7 @@ def read_history(logs: Path, now: datetime) -> History:
             dollars = Decimal(log["dollars"])
             total += dollars
             month += dollars if is_this_month else 0
-            if started.date() < config.BACKFILL_WEEKS_SINCE:
+            if started < config.BACKFILL_WEEKS_SINCE:
                 continue
             tries.update(map(date.fromisoformat, log["weeks_searched"]))
             done.update(map(date.fromisoformat, log["weeks_done"]))

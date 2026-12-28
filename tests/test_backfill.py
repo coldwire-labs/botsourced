@@ -34,7 +34,7 @@ from tests.test_airtable import (
 )
 from tests.fake_claude import FakeClaude
 
-NOW = datetime(2026, 12, 24, 15, tzinfo=UTC)
+NOW = datetime(2026, 12, 29, 15, tzinfo=UTC)
 TODAY = NOW.date()
 PAGE_URL = "https://www.reuters.com/acme"
 US_PAGE = "<p>Acme Rockets will cut 1,500 jobs worldwide, including 300 in the U.S.</p>"
@@ -185,7 +185,7 @@ def test_a_valid_seed() -> None:
         ({"Layoff URL": "https://blog.example.com/a"}, "Layoff URL: site is not the company"),
         ({"Layoff Announced": None}, "Layoff Announced is missing"),
         ({"Layoff Announced": 5}, "Layoff Announced is missing or not a date"),
-        ({"Layoff Announced": "2026-12-25"}, "Layoff Announced is in the future"),
+        ({"Layoff Announced": "2026-12-30"}, "Layoff Announced is in the future"),
         ({"Employees Cut": 0}, "Employees Cut is not"),
         ({"Employees Cut": 1.5}, "Employees Cut is not"),
         ({"Employees Cut": True}, "Employees Cut is not"),
@@ -378,13 +378,13 @@ def test_the_weeks_mode_can_be_paused(world: World, monkeypatch: pytest.MonkeyPa
     assert world.weeks == world.claude.caps == world.airtable.requests == []
 
 
-OLD_RULE = datetime(2026, 12, 23, 22, 37, tzinfo=UTC)
+BEFORE = config.BACKFILL_WEEKS_SINCE - timedelta(minutes=1)
 
 
-def test_weeks_searched_under_the_old_rule_are_searched_again(world: World) -> None:
+def test_weeks_searched_before_the_cutoff_are_searched_again(world: World) -> None:
     """Only their weeks are forgotten. What they cost and the Airtable calls still count."""
     old = {"weeks_searched": NEWEST[:4], "weeks_done": NEWEST[:4], "dollars": "0.2626"}
-    write_log(world.logs, OLD_RULE, **old, airtable_calls=3)
+    write_log(world.logs, BEFORE, **old, airtable_calls=3)
     history = backfill.read_history(world.logs, NOW)
     assert (history.total_dollars, history.month_dollars) == (Decimal("0.2626"),) * 2
     assert history.month_calls == 3
@@ -397,12 +397,12 @@ def test_weeks_searched_under_the_old_rule_are_searched_again(world: World) -> N
     assert backfill.weeks_left(after)[0].start.isoformat() == NEWEST[4]
 
 
-def test_the_real_log_of_the_old_rule_leaves_its_weeks_to_search(tmp_path: Path) -> None:
-    name = "2026-12-23T223722Z-backfill.json"
-    (tmp_path / name).write_bytes((run.LOGS_PATH / name).read_bytes())
+def test_the_two_real_logs_before_the_cutoff_leave_every_week_to_search(tmp_path: Path) -> None:
+    for name in ("2026-12-23T223722Z-backfill.json", "2026-12-28T182446Z-backfill.json"):
+        (tmp_path / name).write_bytes((run.LOGS_PATH / name).read_bytes())
     history = backfill.read_history(tmp_path, NOW)
     assert len(backfill.weeks_left(history)) == 52
-    assert history.total_dollars == Decimal("0.2626")
+    assert history.total_dollars == Decimal("0.2626") + Decimal("0.3326")
 
 
 def test_a_past_week_follows_the_current_entry_rule(world: World) -> None:

@@ -1,6 +1,6 @@
 """Project constants: names, limits, model IDs and field names. Never holds secrets."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 PROJECT_NAME = "Botsourced"
@@ -113,9 +113,10 @@ BACKFILL_MAX_DOLLARS_PER_RUN = Decimal("0.50")
 BACKFILL_MAX_DOLLARS_PER_MONTH = Decimal("3.50")
 # Set to True to pause the weeks mode.
 BACKFILL_WEEKS_PAUSED = False
-# Weeks searched before this day (UTC) used the old entry rule, so they are searched again. What
-# they cost still counts.
-BACKFILL_WEEKS_SINCE = date(2026, 12, 24)
+# Weeks searched before this time are searched again. What they cost still counts. The run of
+# December 23 used the old entry rule. The one of December 28 lost layoffs, because it could not
+# read the robots.txt of some news outlets.
+BACKFILL_WEEKS_SINCE = datetime(2026, 12, 28, 18, 30, tzinfo=UTC)
 BACKFILL_MAX_COMPANIES_PER_RUN = 10
 BACKFILL_MAX_WEEKS_PER_RUN = 4
 BACKFILL_MAX_TRIES_PER_WEEK = 2
@@ -246,6 +247,10 @@ VERIFY_TOTAL_SECONDS = 30.0
 VERIFY_MAX_REDIRECTS = 3
 VERIFY_MAX_ATTEMPTS = 2
 VERIFY_BACKOFF_SECONDS = 2.0
+# RFC 9309 asks for at least five redirects for robots.txt.
+ROBOTS_MAX_REDIRECTS = 5
+# How often one run asks an outlet for its robots.txt if that fails for a temporary reason.
+ROBOTS_MAX_TRIES = 3
 
 # Airtable. The Free plan allows 1,000 calls per workspace per month, 1,000 records per base
 # and 5 requests per second. Raising a limit needs an update to the budget in docs/SETUP.md.

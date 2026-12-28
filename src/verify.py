@@ -20,6 +20,7 @@ import ssl
 import threading
 import time
 import unicodedata
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
@@ -274,8 +275,10 @@ def default_context() -> ssl.SSLContext:
 
 ROBOTS_REFUSED = "robots.txt does not allow us"
 ROBOTS_UNREADABLE = "robots.txt could not be read"
-# The robots.txt of each news outlet that this run has asked for, or None if it can't be read.
-ROBOTS_CACHE: dict[str, str | None] = {}
+# The robots.txt of each news outlet that this run has read.
+ROBOTS_CACHE: dict[str, str] = {}
+# Why an outlet's robots.txt could not be read, and how often this run may still ask for it.
+ROBOTS_FAILED: dict[str, tuple[str, int]] = {}
 
 
 class PageClient:
@@ -296,17 +299,30 @@ class PageClient:
         if not on_domain(host, config.MAJOR_OUTLETS):
             return
         if host not in ROBOTS_CACHE:
+            ROBOTS_CACHE[host] = self._read_rules(host)
+        if not robots_allow(ROBOTS_CACHE[host], url):
+            raise RefusedError(ROBOTS_REFUSED)
+
+    def _read_rules(self, host: str) -> str:
+        """Return an outlet's robots.txt. Without it, no page there may be read.
+
+        A temporary failure must not lose every other page of the outlet, so it is asked for
+        again with the next page, a few times per run. Any other failure is final.
+        """
+        reason, tries = ROBOTS_FAILED.get(host, ("", config.ROBOTS_MAX_TRIES))
+        if tries:
             try:
                 text = self._fetch(f"https://{host}/robots.txt", is_robots=True).html or ""
                 # A web page here is a bot check or an error page, not a set of rules.
-                ROBOTS_CACHE[host] = None if text.lstrip("\ufeff \r\n\t").startswith("<") else text
-            except (RefusedError, UnreachableError):
-                ROBOTS_CACHE[host] = None
-        rules = ROBOTS_CACHE[host]
-        if rules is None:
-            raise UnreachableError(ROBOTS_UNREADABLE)
-        if not robots_allow(rules, url):
-            raise RefusedError(ROBOTS_REFUSED)
+                if not text.lstrip("\ufeff \r\n\t").startswith("<"):
+                    return text
+                reason, tries = "it is a web page", 0
+            except TemporaryError as error:
+                reason, tries = str(error), tries - 1
+            except (RefusedError, UnreachableError) as error:
+                reason, tries = str(error), 0
+            ROBOTS_FAILED[host] = reason, tries
+        raise UnreachableError(f"{ROBOTS_UNREADABLE}: {reason}")
 
     def _fetch(self, url: str, is_robots: bool) -> Page:
         deadline = Deadline(config.VERIFY_TOTAL_SECONDS)
@@ -322,7 +338,8 @@ class PageClient:
             time.sleep(config.VERIFY_BACKOFF_SECONDS)
 
     def _follow(self, url: str, deadline: Deadline, is_robots: bool) -> Page:
-        for _ in range(config.VERIFY_MAX_REDIRECTS + 1):
+        most = config.ROBOTS_MAX_REDIRECTS if is_robots else config.VERIFY_MAX_REDIRECTS
+        for _ in range(most + 1):
             if not is_robots:
                 # Every address on the way is checked.
                 self._check_robots(url, check_page_url(url))
@@ -330,7 +347,7 @@ class PageClient:
             if isinstance(found, Page):
                 return found
             url = found
-        raise UnreachableError(f"more than {config.VERIFY_MAX_REDIRECTS} redirects")
+        raise UnreachableError(f"more than {most} redirects")
 
     def _request(self, url: str, deadline: Deadline, is_robots: bool) -> Page | str:
         """Return the page, or the URL that it redirects to."""
@@ -346,7 +363,7 @@ class PageClient:
             target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             headers = {
                 "User-Agent": config.VERIFY_USER_AGENT,
-                "Accept": "text/plain" if is_robots else ", ".join(HTML_TYPES),
+                "Accept": "text/plain, */*;q=0.1" if is_robots else ", ".join(HTML_TYPES),
                 "Accept-Encoding": "identity",
                 "Connection": "close",
             }
@@ -396,9 +413,25 @@ def _read_robots(response: http.client.HTTPResponse, url: str, deadline: Deadlin
         return Page(url, "")
     if response.status != 200:
         raise UnreachableError(f"HTTP {response.status}")
-    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
-        raise UnreachableError("robots.txt is compressed, which was not requested")
-    return Page(url, _read_body(response, deadline).decode("utf-8", "replace"))
+    body = _read_body(response, deadline)
+    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding in ("gzip", "x-gzip", "deflate"):  # Some sites send it although we don't ask.
+        body = _decompress(body)
+    elif encoding != "identity":
+        raise UnreachableError("it has an unsupported compression")
+    return Page(url, body.decode("utf-8", "replace"))
+
+
+def _decompress(body: bytes) -> bytes:
+    """Return a gzip or zlib body in full, or raise. Rules cut short could miss one against us."""
+    reader = zlib.decompressobj(zlib.MAX_WBITS | 32)  # Finds out which of the two it is.
+    try:
+        text = reader.decompress(body, config.VERIFY_MAX_BYTES)
+    except zlib.error as error:
+        raise UnreachableError("its compression is damaged") from error
+    if not reader.eof or reader.unused_data:
+        raise UnreachableError("its compressed text is too long or cut short")
+    return text
 
 
 def _redirect_target(location: str | None, url: str) -> str:

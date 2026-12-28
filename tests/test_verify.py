@@ -4,10 +4,12 @@ DNS, connections and TLS are faked. The rest is the real http.client, reading fr
 socket pairs. All companies, people and statements are invented.
 """
 
+import gzip
 import socket
 import ssl
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -15,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from src import config, verify
+from src import config, public_files, verify
 from src.match import LayoffEvent, Statement
 from src.verify import Status
 
@@ -124,6 +126,7 @@ def net(monkeypatch: pytest.MonkeyPatch) -> FakeNet:
     monkeypatch.setattr(socket, "create_connection", fake.create_connection)
     monkeypatch.setattr(config, "VERIFY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(verify, "ROBOTS_CACHE", {})
+    monkeypatch.setattr(verify, "ROBOTS_FAILED", {})
     return fake
 
 
@@ -672,18 +675,82 @@ def test_an_outlets_page_is_not_read_if_its_rules_forbid_it(net: FakeNet, text: 
     assert len(net.requests) == 1
 
 
+FORBIDDEN = "User-agent: *\nDisallow: /"
+OPEN_RULES = "User-agent: *\nDisallow: /private/"
+
+
+def packed(data: bytes, encoding: str = "gzip") -> bytes:
+    return http(data, content_type="text/plain", Content_Encoding=encoding)
+
+
 @pytest.mark.parametrize(
-    "responses",
+    ("responses", "reason"),
     [
-        [robots("", status=403)],
-        [robots("", status=503)] * config.VERIFY_MAX_ATTEMPTS,
-        [robots("<html>Are you a robot?</html>", content_type="text/html")],
+        ([robots("", status=401)], "HTTP 401"),
+        ([robots("", status=403)], "HTTP 403"),
+        ([robots("", status=429)] * config.VERIFY_MAX_ATTEMPTS, "HTTP 429"),
+        ([robots("", status=503)] * config.VERIFY_MAX_ATTEMPTS, "HTTP 503"),
+        ([TimeoutError()] * config.VERIFY_MAX_ATTEMPTS, "connection failed: TimeoutError"),
+        ([robots("<html>Are you a robot?</html>", content_type="text/html")], "it is a web page"),
+        ([redirect(f"https://{HOST}/robots.txt")] * 6, "more than 5 redirects"),
+        ([packed(b"x", "br")], "it has an unsupported compression"),
+        ([packed(b"not gzip")], "its compression is damaged"),
+        # Rules that are cut short could hide one against us.
+        ([packed(gzip.compress(OPEN_RULES.encode())[:-12])], "too long or cut short"),
+        ([packed(gzip.compress(b"#" * (config.VERIFY_MAX_BYTES + 1)))], "too long or cut short"),
     ],
 )
-def test_unknown_rules_mean_the_page_is_not_read(net: FakeNet, responses: list[bytes]) -> None:
-    with pytest.raises(verify.UnreachableError, match="robots.txt could not be read"):
+def test_unknown_rules_mean_the_page_is_not_read(
+    net: FakeNet, responses: list[Any], reason: str
+) -> None:
+    with pytest.raises(verify.UnreachableError, match="^robots.txt could not be read: ") as caught:
         fetch(net, ARTICLE, *responses)
+    assert reason in str(caught.value) and public_files.SAFE_TEXT.fullmatch(str(caught.value))
     assert net.responses == []
+
+
+@pytest.mark.parametrize(
+    ("encoding", "pack"), [("gzip", gzip.compress), ("deflate", zlib.compress)]
+)
+def test_compressed_rules_are_followed(net: FakeNet, encoding: str, pack: Any) -> None:
+    assert fetch(net, ARTICLE, packed(pack(OPEN_RULES.encode()), encoding), http()).html == PAGE
+    verify.ROBOTS_CACHE.clear()
+    with pytest.raises(verify.RefusedError, match="^robots.txt does not allow us$"):
+        fetch(net, ARTICLE, packed(pack(FORBIDDEN.encode()), encoding))
+
+
+def test_rules_after_five_redirects_are_followed(net: FakeNet) -> None:
+    """The rules of the first address apply, wherever the file is."""
+    hops = [redirect(f"https://{HOST}/robots.txt")] * 5
+    assert fetch(net, ARTICLE, *hops, robots(OPEN_RULES), http()).html == PAGE
+    verify.ROBOTS_CACHE.clear()
+    with pytest.raises(verify.RefusedError, match="^robots.txt does not allow us$"):
+        fetch(net, ARTICLE, *hops, robots(FORBIDDEN))
+
+
+def test_a_temporary_failure_does_not_lose_the_outlets_other_pages(net: FakeNet) -> None:
+    down = [robots("", status=503)] * config.VERIFY_MAX_ATTEMPTS
+    with pytest.raises(verify.UnreachableError):
+        fetch(net, ARTICLE, *down)
+    assert fetch(net, f"{ARTICLE}-2", robots(OPEN_RULES), http()).html == PAGE
+
+
+def test_an_outlet_is_asked_only_a_few_times(net: FakeNet) -> None:
+    down = [robots("", status=503)] * config.VERIFY_MAX_ATTEMPTS
+    for _ in range(config.ROBOTS_MAX_TRIES):
+        with pytest.raises(verify.UnreachableError):
+            fetch(net, ARTICLE, *down)
+    asked = len(net.requests)
+    with pytest.raises(verify.UnreachableError, match="HTTP 503"):
+        fetch(net, ARTICLE)
+    assert len(net.requests) == asked
+
+
+def test_a_refusal_is_final(net: FakeNet) -> None:
+    for responses in ([robots("", status=403)], []):
+        with pytest.raises(verify.UnreachableError, match="HTTP 403"):
+            fetch(net, ARTICLE, *responses)
+    assert len(net.requests) == 1
 
 
 def test_the_rules_are_read_once_per_run(net: FakeNet) -> None:
