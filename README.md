@@ -20,20 +20,13 @@ An entry that fails any step isn't published. The full rules are in [How entries
 
 ## How it runs
 
-Each system has only the access that it needs.
+A Cloudflare Worker starts the jobs on a schedule. Everything else runs in GitHub Actions, and each part gets only the access it needs.
 
 <img src="docs/images/architecture.svg" width="100%" alt="A diagram of the systems: a Cloudflare Worker starts read-only jobs in GitHub Actions, which read the sources, find and check quotes with the Claude API, and use a private Airtable queue where a person approves or rejects each entry; one commit job writes the data file, and a separate job publishes the site from it.">
 
-- **Secrets stay out of the repo:** they are only in GitHub Actions secrets and the Worker's secret store. The Airtable token is a GitHub Actions secret.
-- **Hard caps:** code limits the spending and API calls of every run. The limits come from a secret, and a run refuses to start without them.
-- **Nothing unpublished in public logs:** they never show the name, quote or link of a layoff that isn't published.
-- **Pinned code:** third-party actions are pinned to a full commit SHA, and Python packages to their hashes.
-- **The site deploy can't sign in to Claude:** it starts only after a push or an export, and the sign-in rule refuses both.
-- **`main` is protected:** nobody can delete it or rewrite its history.
-
 ## The data
 
-[`data/entries.csv`](data/entries.csv) has one row for each layoff: the company, dates, size and scope, the AI label, each quote with its speaker, date and link, and the source of the layoff.
+[data/entries.csv](data/entries.csv) has one row per layoff, with the company, dates, size, the AI label, each quote with who said it, when and where, and how the layoff was reported.
 
 It is updated up to twice a day. You can use it under [CC BY 4.0](data/LICENSE). Please cite it as "Botsourced, Coldwire Labs".
 
@@ -43,9 +36,13 @@ Found a mistake? Email corrections@coldwirelabs.com. [CORRECTIONS.md](CORRECTION
 
 ## Security
 
-- **No stored Claude API key:** the workflows sign in to Claude with short-lived workload identity tokens.
-- **Pinned actions:** every third-party GitHub Action is pinned to a full commit SHA.
-- **Reporting a problem:** please report it privately, as described in [SECURITY.md](SECURITY.md).
+There are no keys or passwords in this repo. The Airtable token is stored in GitHub Actions secrets, and the scheduler's token is stored in the Cloudflare Worker.
+
+There's no stored Claude API key either. The workflows sign in with short-lived tokens, and only scheduled or manual runs on main are let in, so the site deploy can't sign in at all.
+
+Every run has hard limits on spending and API calls, and it won't start without them. The public run logs show totals only, never the name, quote or link of a layoff that hasn't been published. Third-party actions are pinned to full commit SHAs, Python packages are pinned to hashes, and nobody can delete main or rewrite its history.
+
+Found a security problem? Please report it privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
