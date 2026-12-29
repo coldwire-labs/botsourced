@@ -19,11 +19,10 @@ pip install --require-hashes -r requirements-dev.txt
 python -m pytest
 ```
 
-The scheduler has its own tests, which need Node.js:
+The site and the scheduler have their own tests, which need Node.js:
 
 ```sh
-cd scheduler
-node --test
+node --test tests/site.test.mjs scheduler/scheduler.test.mjs
 ```
 
 ## Code

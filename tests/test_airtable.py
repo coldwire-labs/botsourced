@@ -362,6 +362,33 @@ def test_invalid_candidates_are_rejected_and_the_rest_go_ahead(
     assert len(result.created) == 1
 
 
+# Invisible characters that change the direction of text, so that it can read as something else.
+DIRECTION_CONTROLS = [0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+
+
+@pytest.mark.parametrize("code", DIRECTION_CONTROLS, ids=hex)
+def test_text_direction_controls_are_never_accepted(code: int) -> None:
+    mark = chr(code)
+    for text in (f"{mark}Acme", f"Ac{mark}me", f"Acme{mark}"):
+        entries = [
+            replace(ENTRY, company=text),
+            replace(ENTRY, ai=replace(AI, quote=text)),
+            replace(ENTRY, ai=replace(AI, speaker=text)),
+            replace(ENTRY, statement=replace(STATEMENT, quote=text)),
+            replace(ENTRY, statement=replace(STATEMENT, speaker=text)),
+        ]
+        for entry in entries:
+            with pytest.raises(ValueError, match="hidden characters"):
+                airtable.check_entry(entry, TODAY)
+        for changed in (
+            replace(ENTRY, layoff_url=f"https://www.example.com/{text}"),
+            replace(ENTRY, ai=replace(AI, url=f"https://www.example.com/{text}")),
+            replace(ENTRY, layoff_source=f"News{mark}"),
+        ):
+            with pytest.raises(ValueError):
+                airtable.check_entry(changed, TODAY)
+
+
 @pytest.mark.parametrize("bad", [Candidate(ENTRY, 1.5), Candidate(ENTRY, None, "x" * 5_001)])
 def test_invalid_review_details_are_rejected(bad: Candidate) -> None:
     fake = FakeAirtable()

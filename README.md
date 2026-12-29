@@ -10,7 +10,7 @@ Layoffs come from official filings and notices, company statements and major new
 
 ## Status
 
-Work in progress. A public site is coming. Published entries are in [`data/entries.csv`](data/entries.csv).
+Work in progress. Browse the entries at [coldwire-labs.github.io/botsourced](https://coldwire-labs.github.io/botsourced/), or download [`data/entries.csv`](data/entries.csv).
 
 ## Corrections and security
 

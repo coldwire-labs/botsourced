@@ -136,6 +136,29 @@ def test_an_unchanged_file_is_not_written(path: Path, monkeypatch: pytest.Monkey
     assert (result.added, result.withdrawn, result.row_count) == ([], [], 1)
 
 
+# --- Text that reads right to left ---
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"Company": "\u202eevil\u202d Corp \u2067abc"},
+        {"AI Quote": "right \u202eto left"},
+        {"Speaker": "Jo\u200fExample"},
+    ],
+)
+def test_text_direction_controls_are_never_published(path: Path, changes: dict[str, str]) -> None:
+    result = run(path, approved() | changes)
+    assert "hidden characters" in result.rejections[0].reason
+    assert (result.added, ids_in(path)) == ([], [])
+
+
+def test_a_published_row_with_a_direction_control_stops_the_export(path: Path) -> None:
+    path.write_text(f"{HEADER}\n{ACME_LINE.replace('Acme', 'Ac\u202eme', 1)}\n")
+    with pytest.raises(export.ExportError, match="line 2: .*hidden characters"):
+        run(path)
+
+
 # --- CSV injection ---
 
 

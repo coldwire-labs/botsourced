@@ -15,6 +15,7 @@ from src import backfill, public_files
 WORKFLOWS = {path.name: path.read_text() for path in Path(".github/workflows").glob("*.yml")}
 CALLERS = ("pipeline.yml", "export.yml", "cleanup.yml", "backfill.yml")
 TEST = "discovery-test.yml"
+PAGES = "pages.yml"
 CALLS_CLAUDE = ("pipeline.yml", "backfill.yml", TEST)
 SCHEDULER = Path("scheduler")
 # What the scheduler starts, in New York time.
@@ -28,7 +29,7 @@ SLOTS = [
 
 
 def test_the_expected_workflows_exist() -> None:
-    assert set(WORKFLOWS) == {*CALLERS, "commit.yml", TEST}
+    assert set(WORKFLOWS) == {*CALLERS, "commit.yml", TEST, PAGES}
 
 
 @pytest.mark.parametrize("name", WORKFLOWS)
@@ -39,7 +40,7 @@ def test_security_rules(name: str) -> None:
     # GitHub hides secrets in logs, but not variables, and this repo's logs are public.
     assert not re.search(r"\bvars\b", text)
     caps = "          LIMITS: ${{ secrets.LIMITS }} # The caps. The run refuses to start without them.\n"
-    assert text.count(caps) == text.count("LIMITS") // 2 == (name != "commit.yml")
+    assert text.count(caps) == text.count("LIMITS") // 2 == (name not in ("commit.yml", PAGES))
     assert "\npermissions:\n  contents: read\n" in text
     for action in re.findall(r"uses: (.+)", text):
         pinned = re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+", action)
@@ -120,8 +121,8 @@ def test_only_the_commit_job_keeps_git_credentials() -> None:
 
 def test_permissions() -> None:
     for name, text in WORKFLOWS.items():
-        assert text.count("id-token: write") == (name in CALLS_CLAUDE)
-        assert text.count("contents: write") == (name != TEST)
+        assert text.count("  id-token: write") == (name in (*CALLS_CLAUDE, PAGES))
+        assert text.count("contents: write") == (name not in (TEST, PAGES))
     for name in CALLERS:
         run_job, commit_job = WORKFLOWS[name].split("\n  commit:\n")
         assert "contents: write" not in run_job
@@ -161,6 +162,28 @@ def test_the_discovery_test_only_reads() -> None:
     ]
     assert text.count("inputs.") == 3
     assert 'run: python -m src.run discovery-test --plan "$PLAN" -- "$START" "$END"\n' in text
+
+
+def test_pages_can_only_publish_the_site() -> None:
+    text = WORKFLOWS[PAGES]
+    triggers = text.split("\non:\n")[1].split("\npermissions:\n")[0]
+    # Never workflow_dispatch: with id-token: write, a manual run could sign in to Claude.
+    assert re.findall(r"^ {2}(\w+):", triggers, re.MULTILINE) == ["push", "workflow_run"]
+    assert "    branches: [main]\n" in triggers
+    paths = re.findall(r"^ {6}- (.+)", triggers, re.MULTILINE)
+    assert paths == ["site/**", "data/entries.csv", ".github/workflows/pages.yml"]
+    assert "    workflows: [Export]\n    types: [completed]\n" in triggers
+    assert WORKFLOWS["export.yml"].split("\n")[1] == "name: Export"
+    before, jobs = text.split("\njobs:\n")
+    assert before.count("write") == before.count("id-token: write") == 1  # Only in the comment.
+    build, deploy = jobs.split("\n  deploy:\n")
+    assert "    permissions:\n      contents: read\n    steps:" in build and "write" not in build
+    assert "ref: main #" in build and "persist-credentials: false" in build
+    assert "node --test tests/site.test.mjs" in build
+    granted = deploy.split("    permissions:\n")[1].split("    environment:\n")[0]
+    assert re.findall(r"([\w-]+): (\w+)", granted) == [("pages", "write"), ("id-token", "write")]
+    assert "run:" not in deploy and deploy.count("uses:") == 1 and "actions/deploy-pages@" in deploy
+    assert "secrets" not in text and "github.event" not in text
 
 
 # --- The commit script ---

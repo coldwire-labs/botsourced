@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Botsourced: what companies said about AI and people around their layoffs</title>
+<meta name="description" content="Large layoffs where the company itself linked the cuts to AI or mentioned AI alongside them, in its own words, with sources.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Botsourced</h1>
+  <p class="tagline">What companies said about people, next to what they did.</p>
+  <p>Layoffs where the company linked the cuts to AI, or mentioned AI alongside them, in its own words. A person checks every entry against its sources.</p>
+</header>
+
+<main>
+  <div id="controls" class="controls" role="search" hidden>
+    <label class="wide">Search <input id="search" type="search" placeholder="Company, quote or speaker" autocomplete="off" spellcheck="false"></label>
+    <label>Sort by
+      <select id="sort">
+        <option value="announced desc">Newest first</option>
+        <option value="announced asc">Oldest first</option>
+        <option value="company asc">Company, A to Z</option>
+        <option value="company desc">Company, Z to A</option>
+        <option value="people desc">Most people cut</option>
+        <option value="people asc">Fewest people cut</option>
+        <option value="percent desc">Highest % of workforce</option>
+        <option value="percent asc">Lowest % of workforce</option>
+      </select>
+    </label>
+    <label>AI <select id="label"><option value="">All</option></select></label>
+    <label>Scope <select id="scope"><option value="">All</option></select></label>
+    <label>Source type <select id="source"><option value="">All</option></select></label>
+    <label>People-first statement
+      <select id="statement">
+        <option value="">All</option>
+        <option value="yes">With one</option>
+        <option value="no">Without one</option>
+      </select>
+    </label>
+    <p class="status"><span id="count" role="status"></span> <button id="clear" type="button" hidden>Clear filters</button></p>
+  </div>
+
+  <p id="loading">Loading the entries.</p>
+  <noscript><p>This table needs JavaScript. You can also <a href="entries.csv">download the data as CSV</a>.</p></noscript>
+  <p id="failed" role="alert" hidden>The table can’t be shown right now. You can still <a href="entries.csv">download the data as CSV</a>.</p>
+  <p id="none" hidden>No layoffs match.</p>
+
+  <table id="table" role="table" aria-label="Layoffs" hidden>
+    <thead role="rowgroup">
+      <tr role="row">
+        <th role="columnheader" scope="col" class="company"><button type="button" data-sort="company">Company</button></th>
+        <th role="columnheader" scope="col" class="announced"><button type="button" data-sort="announced">Announced</button></th>
+        <th role="columnheader" scope="col" class="people-cut"><button type="button" data-sort="people">People cut</button></th>
+        <th role="columnheader" scope="col" class="ai">AI</th>
+        <th role="columnheader" scope="col" class="what-they-said">What they said</th>
+        <th role="columnheader" scope="col" class="source-type">Source type</th>
+      </tr>
+    </thead>
+    <tbody id="rows" role="rowgroup"></tbody>
+  </table>
+</main>
+
+<footer>
+  <p><strong>We show what each company said. We don’t claim AI caused any layoff.</strong></p>
+  <p>“…” means that the quote may be part of a longer sentence.</p>
+  <p><a href="https://github.com/coldwire-labs/botsourced/blob/main/docs/METHOD.md" rel="noopener noreferrer">How entries are chosen and checked</a> · <a href="entries.csv" download="botsourced-entries.csv">Download the data (CSV)</a> · Corrections: <a href="mailto:corrections@coldwirelabs.com">corrections@coldwirelabs.com</a></p>
+  <p><span id="updated"></span>Checked twice a day.</p>
+</footer>
+</body>
+</html>
