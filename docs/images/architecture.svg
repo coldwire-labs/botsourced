@@ -29,9 +29,12 @@
   <text x="336" y="40" class="name">GitHub Actions</text>
   <text x="336" y="61" class="note">public logs, totals only</text>
   <rect x="246" y="74" width="180" height="494" rx="10" class="area"/>
-  <text x="336" y="97" class="name">Read-only jobs</text>
+  <text x="336" y="97" class="name">Read-only repo access</text>
   <rect x="256" y="110" width="160" height="328" rx="8" class="box"/>
-  <text x="336" y="279" class="name">Pipeline</text>
+  <text x="336" y="249" class="name">Pipeline</text>
+  <text x="336" y="269" class="note">Finds layoffs,</text>
+  <text x="336" y="289" class="note">proposes and</text>
+  <text x="336" y="309" class="note">checks quotes</text>
   <rect x="256" y="450" width="160" height="48" rx="8" class="box"/>
   <text x="336" y="479" class="name">Export</text>
   <rect x="256" y="508" width="160" height="48" rx="8" class="box"/>
