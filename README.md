@@ -14,63 +14,15 @@ We show what each company said. We don't claim that AI caused any layoff.
 
 ## How an entry gets in
 
-```mermaid
-flowchart TD
-    sec["SEC filings"] --> claude
-    warn["State WARN notices"] --> claude
-    company["Company statements"] --> claude
-    news["Listed news outlets"] --> claude
-    claude["Claude proposes a quote"] --> code["Code checks it word for word on the source page"]
-    code --> second["A second model can only lower the label or reject the quote"]
-    second --> person["A person approves it"]
-    person --> published["Published within a day"]
-```
+<img src="docs/images/how-it-works.svg" width="100%" alt="A diagram of the steps: SEC filings, state WARN notices, company statements and listed news outlets lead to a quote that Claude proposes, code checks it word for word on the source page, a second model can only lower the label or reject it, a person approves it, and it is published within a day.">
 
 An entry that fails any step isn't published. The full rules are in [How entries are chosen and checked](docs/METHOD.md).
 
 ## How it runs
 
-Each colored area is a separate system with its own access.
+Each system has only the access that it needs.
 
-```mermaid
-flowchart TD
-    subgraph cloudflare["Cloudflare"]
-        worker["botsourced-scheduler<br>Cron only, no public URL<br>Token works only on this repo's Actions"]
-    end
-    subgraph sources["Sources"]
-        official["SEC EDGAR<br>State WARN notices"]
-        web["Company sites<br>Listed news outlets<br>(robots.txt respected)"]
-    end
-    subgraph anthropic["Claude API"]
-        claude["Short-lived sign-in, no stored key<br>Accepts only this repo's main branch, in scheduled or manual runs"]
-    end
-    subgraph actions["GitHub Actions: public logs, totals only"]
-        subgraph jobs["Can read the repo, not change it"]
-            pipeline["Pipeline"]
-            export["Export"]
-            cleanup["Cleanup"]
-        end
-        commit["Commit job<br>The only one that can change the repo<br>Accepts only expected data files"]
-        pages["Pages build and deploy"]
-    end
-    subgraph airtable["Airtable: private"]
-        queue["Review queue<br>A person approves or rejects"]
-    end
-    subgraph public["Public"]
-        csv["data/entries.csv"]
-        site["GitHub Pages site"]
-    end
-    worker -->|starts| jobs
-    sources --> pipeline
-    pipeline <-->|finds and checks quotes| claude
-    pipeline -->|candidates| queue
-    queue -->|approved entries| export
-    cleanup -->|deletes old records| queue
-    jobs -->|new files| commit
-    commit --> csv
-    csv --> pages
-    pages --> site
-```
+<img src="docs/images/architecture.svg" width="100%" alt="A diagram of the systems: a Cloudflare Worker starts read-only jobs in GitHub Actions, which read the sources, find and check quotes with the Claude API, and use a private Airtable queue where a person approves or rejects each entry; one commit job writes the data file, and a separate job publishes the site from it.">
 
 - **Secrets stay out of the repo:** they are only in GitHub Actions secrets and the Worker's secret store. The Airtable token is a GitHub Actions secret.
 - **Hard caps:** code limits the spending and API calls of every run. The limits come from a secret, and a run refuses to start without them.

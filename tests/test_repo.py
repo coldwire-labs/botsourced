@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ SECRET = re.compile(
     r"\b(?:pat[A-Za-z0-9]{14}\.[0-9a-f]{20}|gh[a-z]_[A-Za-z0-9]{20}|github_pat_\w{20}|sk-ant-\w+"
     r"|(?:fdrl|svac|wrkspc|fdis)_[0-9]\w{10,})|[\w-]+\.[\w-]+\.workers\.dev\b"
 )
+SVG_SCRIPT = re.compile(r"<\s*(?:\w+:)?(?:script|foreignObject)\b", re.IGNORECASE)
+SVG_OUTSIDE = re.compile(r"url\(\s*['\"]?\s*(?!['\"#\s])|@import", re.IGNORECASE)
 AIRTABLE_ID = re.compile(r"\b(?:app|tbl|viw|fld)(?=[A-Za-z]*[0-9])[A-Za-z0-9]{14}\b")
 
 
@@ -54,3 +57,44 @@ def test_links_in_the_docs_work() -> None:
         path = REPO / name
         for link in re.findall(r"\]\(([^)#]+)", path.read_text()):
             assert link.startswith("https://") or (path.parent / link).exists(), (name, link)
+
+
+def svg_problems(text: str) -> list[str]:
+    """Return what could run code in an SVG or load something from outside it."""
+    problems = [match[0] for match in (*SVG_SCRIPT.finditer(text), *SVG_OUTSIDE.finditer(text))]
+    for element in ET.fromstring(text).iter():
+        for name, value in element.attrib.items():
+            local = name.rsplit("}")[-1].lower()  # ElementTree writes xlink:href as {...}href.
+            if local.startswith("on") or (local in ("href", "src") and not value.startswith("#")):
+                problems.append(f"{local}={value}")
+    return problems
+
+
+def test_svg_files_run_nothing_and_load_nothing() -> None:
+    files = [*(REPO / "docs/images").rglob("*.svg"), *(REPO / "site").rglob("*.svg")]
+    assert {"how-it-works.svg", "architecture.svg", "favicon.svg"} <= {path.name for path in files}
+    for path in files:
+        assert svg_problems(path.read_text()) == [], path.name
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<script>1</script>",
+        "<foreignObject/>",
+        '<rect onclick="x()"/>',
+        '<image href="https://example.com/a.png"/>',
+        '<image href="data:image/png;base64,AAAA"/>',
+        '<a xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="https://example.com"/>',
+        '<rect fill="url(https://example.com/a)"/>',
+        "<style>text { src: url( 'https://example.com/f' ) }</style>",
+        "<style>@import 'https://example.com/a.css';</style>",
+    ],
+)
+def test_an_unsafe_svg_is_noticed(content: str) -> None:
+    assert svg_problems(f'<svg xmlns="http://www.w3.org/2000/svg">{content}</svg>')
+
+
+def test_an_svg_may_refer_to_itself() -> None:
+    content = '<use href="#a"/><rect fill="url(#b)"/>'
+    assert svg_problems(f'<svg xmlns="http://www.w3.org/2000/svg">{content}</svg>') == []

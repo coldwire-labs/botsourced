@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 812" role="img" aria-labelledby="title desc">
+  <title id="title">How Botsourced runs</title>
+  <desc id="desc">A Cloudflare Worker starts the jobs in GitHub Actions. The pipeline reads the sources, finds and checks quotes with the Claude API, and sends candidates to a private Airtable queue, where a person approves or rejects them. The export takes the approved entries, and the cleanup deletes old records. These jobs can&#x27;t change the repo. They hand new files to the commit job, the only writer, which updates data/entries.csv. The Pages job then publishes the GitHub Pages site.</desc>
+  <style>
+    text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #E6F7F7; text-anchor: middle; }
+    .name { font-weight: 600; }
+    .note { fill: #8FB8B8; }
+    .box { fill: #111; stroke: #00FFFF; stroke-width: 1.5; }
+    .area { fill: none; stroke: #00FFFF; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .line { fill: none; stroke: #00FFFF; stroke-width: 1.5; }
+    .head { fill: #00FFFF; }
+  </style>
+  <rect x="1" y="1" width="878" height="810" rx="18" fill="#0B0B0B" stroke="#00FFFF" stroke-width="2"/>
+
+  <!-- Cloudflare -->
+  <rect x="14" y="214" width="140" height="220" rx="12" class="area"/>
+  <text x="84" y="238" class="name">Cloudflare</text>
+  <rect x="24" y="250" width="120" height="174" rx="8" class="box"/>
+  <text x="84" y="276" class="name">botsourced-</text>
+  <text x="84" y="298" class="name">scheduler</text>
+  <text x="84" y="320" class="note">Cron only,</text>
+  <text x="84" y="342" class="note">no public URL</text>
+  <text x="84" y="364" class="note">Token works</text>
+  <text x="84" y="386" class="note">only on this</text>
+  <text x="84" y="408" class="note">repo's Actions</text>
+
+  <!-- GitHub Actions -->
+  <rect x="236" y="16" width="200" height="780" rx="12" class="area"/>
+  <text x="336" y="40" class="name">GitHub Actions</text>
+  <text x="336" y="61" class="note">public logs, totals only</text>
+  <rect x="246" y="74" width="180" height="494" rx="10" class="area"/>
+  <text x="336" y="97" class="name">Read-only jobs</text>
+  <rect x="256" y="110" width="160" height="328" rx="8" class="box"/>
+  <text x="336" y="279" class="name">Pipeline</text>
+  <rect x="256" y="450" width="160" height="48" rx="8" class="box"/>
+  <text x="336" y="479" class="name">Export</text>
+  <rect x="256" y="508" width="160" height="48" rx="8" class="box"/>
+  <text x="336" y="537" class="name">Cleanup</text>
+  <rect x="256" y="610" width="160" height="92" rx="8" class="box"/>
+  <text x="336" y="631" class="name">Commit job</text>
+  <text x="336" y="651" class="note">The only writer.</text>
+  <text x="336" y="671" class="note">Accepts only</text>
+  <text x="336" y="691" class="note">expected data files</text>
+  <rect x="256" y="720" width="160" height="66" rx="8" class="box"/>
+  <text x="336" y="748" class="name">Pages build</text>
+  <text x="336" y="768" class="name">and deploy</text>
+
+  <!-- Outside services -->
+  <rect x="528" y="74" width="180" height="142" rx="8" class="box"/>
+  <text x="618" y="97.5" class="name">Sources</text>
+  <text x="618" y="118.5" class="note">SEC EDGAR</text>
+  <text x="618" y="139.5" class="note">State WARN notices</text>
+  <text x="618" y="160.5" class="note">Company sites</text>
+  <text x="618" y="181.5" class="note">Listed news outlets</text>
+  <text x="618" y="202.5" class="note">robots.txt respected</text>
+  <rect x="528" y="230" width="180" height="160" rx="8" class="box"/>
+  <text x="618" y="252" class="name">Claude API</text>
+  <text x="618" y="273" class="note">Short-lived sign-in,</text>
+  <text x="618" y="294" class="note">no stored key</text>
+  <text x="618" y="315" class="note">Only this repo's</text>
+  <text x="618" y="336" class="note">main branch, in</text>
+  <text x="618" y="357" class="note">scheduled or</text>
+  <text x="618" y="378" class="note">manual runs</text>
+  <rect x="528" y="404" width="180" height="164" rx="8" class="box"/>
+  <text x="618" y="458" class="name">Airtable</text>
+  <text x="618" y="480" class="note">Private review queue</text>
+  <text x="618" y="502" class="note">A person approves</text>
+  <text x="618" y="524" class="note">or rejects</text>
+
+  <!-- Public -->
+  <rect x="718" y="586" width="148" height="210" rx="12" class="area"/>
+  <text x="792" y="609" class="name">Public</text>
+  <rect x="730" y="622" width="124" height="68" rx="8" class="box"/>
+  <text x="792" y="661">data/entries.csv</text>
+  <rect x="730" y="742" width="124" height="46" rx="8" class="box"/>
+  <text x="792" y="760">GitHub Pages</text>
+  <text x="792" y="780">site</text>
+
+  <!-- Arrows -->
+  <polyline points="154,320 239,320" class="line"/>
+  <polygon points="246,320 238,315 238,325" class="head"/>
+  <text x="195" y="312">starts</text>
+  <polyline points="528,145 423,145" class="line"/>
+  <polygon points="416,145 424,150 424,140" class="head"/>
+  <text x="482" y="137">reads</text>
+  <polyline points="423,310 521,310" class="line"/>
+  <polygon points="528,310 520,305 520,315" class="head"/>
+  <polygon points="416,310 424,315 424,305" class="head"/>
+  <text x="482" y="282">finds and</text>
+  <text x="482" y="302">checks</text>
+  <text x="482" y="328">quotes</text>
+  <polyline points="416,424 521,424" class="line"/>
+  <polygon points="528,424 520,419 520,429" class="head"/>
+  <text x="482" y="416">candidates</text>
+  <polyline points="528,474 423,474" class="line"/>
+  <polygon points="416,474 424,479 424,469" class="head"/>
+  <text x="482" y="466">approved</text>
+  <polyline points="416,532 521,532" class="line"/>
+  <polygon points="528,532 520,527 520,537" class="head"/>
+  <text x="482" y="524">deletes old</text>
+  <text x="482" y="550">records</text>
+  <text x="482" y="492">entries</text>
+  <polyline points="336,568 336,603" class="line"/>
+  <polygon points="336,610 331,602 341,602" class="head"/>
+  <text x="386" y="594">new files</text>
+  <polyline points="416,656 723,656" class="line"/>
+  <polygon points="730,656 722,651 722,661" class="head"/>
+  <text x="577" y="648">updated data</text>
+  <polyline points="792,690 792,732 423,732" class="line"/>
+  <polygon points="416,732 424,737 424,727" class="head"/>
+  <text x="577" y="724">latest data</text>
+  <polyline points="416,768 723,768" class="line"/>
+  <polygon points="730,768 722,763 722,773" class="head"/>
+  <text x="577" y="760">publishes</text>
+</svg>

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 272" role="img" aria-labelledby="title desc">
+  <title id="title">How an entry gets in</title>
+  <desc id="desc">Layoffs come from SEC filings, state WARN notices, company statements and listed news outlets. Claude proposes a quote, code checks it word for word on the source page, a second model can only lower the label or reject it, a person approves it, and it is published within a day.</desc>
+  <style>
+    text { font: 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #E6F7F7; text-anchor: middle; }
+    .name { font-weight: 600; }
+    .note { fill: #8FB8B8; }
+    .box { fill: #111; stroke: #00FFFF; stroke-width: 1.5; }
+    .area { fill: none; stroke: #00FFFF; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .line { fill: none; stroke: #00FFFF; stroke-width: 1.5; }
+    .head { fill: #00FFFF; }
+  </style>
+  <rect x="1" y="1" width="878" height="270" rx="18" fill="#0B0B0B" stroke="#00FFFF" stroke-width="2"/>
+
+  <!-- Sources -->
+  <rect x="18" y="20" width="158" height="52" rx="8" class="box"/>
+  <text x="97" y="51">SEC filings</text>
+  <rect x="18" y="80" width="158" height="52" rx="8" class="box"/>
+  <text x="97" y="111">State WARN notices</text>
+  <rect x="18" y="140" width="158" height="52" rx="8" class="box"/>
+  <text x="97" y="171">Company statements</text>
+  <rect x="18" y="200" width="158" height="52" rx="8" class="box"/>
+  <text x="97" y="231">Listed news outlets</text>
+
+  <!-- The four sources join into one arrow -->
+  <path d="M176 46H190V226H176M176 106H190M176 166H190" class="line"/>
+  <polyline points="190,136 205,136" class="line"/>
+  <polygon points="212,136 204,131 204,141" class="head"/>
+
+  <!-- Steps -->
+  <rect x="212" y="76" width="112" height="120" rx="8" class="box"/>
+  <text x="268" y="121">Claude</text>
+  <text x="268" y="141">proposes</text>
+  <text x="268" y="161">a quote</text>
+  <polyline points="324,136 339.5,136" class="line"/>
+  <polygon points="346.5,136 338.5,131 338.5,141" class="head"/>
+  <rect x="346.5" y="76" width="112" height="120" rx="8" class="box"/>
+  <text x="402.5" y="111">Code checks</text>
+  <text x="402.5" y="131">it word for</text>
+  <text x="402.5" y="151">word on the</text>
+  <text x="402.5" y="171">source page</text>
+  <polyline points="458.5,136 474,136" class="line"/>
+  <polygon points="481,136 473,131 473,141" class="head"/>
+  <rect x="481" y="76" width="112" height="120" rx="8" class="box"/>
+  <text x="537" y="101">A second</text>
+  <text x="537" y="121">model can</text>
+  <text x="537" y="141">only lower</text>
+  <text x="537" y="161">the label or</text>
+  <text x="537" y="181">reject it</text>
+  <polyline points="593,136 608.5,136" class="line"/>
+  <polygon points="615.5,136 607.5,131 607.5,141" class="head"/>
+  <rect x="615.5" y="76" width="112" height="120" rx="8" class="box"/>
+  <text x="671.5" y="131">A person</text>
+  <text x="671.5" y="151">approves it</text>
+  <polyline points="727.5,136 743,136" class="line"/>
+  <polygon points="750,136 742,131 742,141" class="head"/>
+  <rect x="750" y="76" width="112" height="120" rx="8" class="box"/>
+  <text x="806" y="131">Published</text>
+  <text x="806" y="151">within a day</text>
+</svg>
