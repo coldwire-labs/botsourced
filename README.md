@@ -4,10 +4,7 @@
 
 [Browse the entries](https://coldwire-labs.github.io/botsourced/)
 
-<p>
-  <img src="docs/images/site-desktop.png" width="72%" alt="The Botsourced table: each layoff with its date, its size, how the company linked it to AI, the quote and the sources">
-  <img src="docs/images/site-phone.png" width="24%" alt="The same entries as cards on a phone">
-</p>
+<img src="docs/images/site-desktop.png" width="100%" alt="The Botsourced table: each layoff with its date, its size, how the company linked it to AI, the quote and the sources">
 
 ## What it is
 
@@ -30,6 +27,57 @@ flowchart TD
 ```
 
 An entry that fails any step isn't published. The full rules are in [How entries are chosen and checked](docs/METHOD.md).
+
+## How it runs
+
+Each colored area is a separate system with its own access.
+
+```mermaid
+flowchart TD
+    subgraph cloudflare["Cloudflare"]
+        worker["botsourced-scheduler<br>Cron only, no public URL<br>Token works only on this repo's Actions"]
+    end
+    subgraph sources["Sources"]
+        official["SEC EDGAR<br>State WARN notices"]
+        web["Company sites<br>Listed news outlets<br>(robots.txt respected)"]
+    end
+    subgraph anthropic["Claude API"]
+        claude["Short-lived sign-in, no stored key<br>Accepts only this repo's main branch, in scheduled or manual runs"]
+    end
+    subgraph actions["GitHub Actions: public logs, totals only"]
+        subgraph jobs["Can read the repo, not change it"]
+            pipeline["Pipeline"]
+            export["Export"]
+            cleanup["Cleanup"]
+        end
+        commit["Commit job<br>The only one that can change the repo<br>Accepts only expected data files"]
+        pages["Pages build and deploy"]
+    end
+    subgraph airtable["Airtable: private"]
+        queue["Review queue<br>A person approves or rejects"]
+    end
+    subgraph public["Public"]
+        csv["data/entries.csv"]
+        site["GitHub Pages site"]
+    end
+    worker -->|starts| jobs
+    sources --> pipeline
+    pipeline <-->|finds and checks quotes| claude
+    pipeline -->|candidates| queue
+    queue -->|approved entries| export
+    cleanup -->|deletes old records| queue
+    jobs -->|new files| commit
+    commit --> csv
+    csv --> pages
+    pages --> site
+```
+
+- **Secrets stay out of the repo:** they are only in GitHub Actions secrets and the Worker's secret store. The Airtable token is a GitHub Actions secret.
+- **Hard caps:** code limits the spending and API calls of every run. The limits come from a secret, and a run refuses to start without them.
+- **Nothing unpublished in public logs:** they never show the name, quote or link of a layoff that isn't published.
+- **Pinned code:** third-party actions are pinned to a full commit SHA, and Python packages to their hashes.
+- **The site deploy can't sign in to Claude:** it starts only after a push or an export, and the sign-in rule refuses both.
+- **`main` is protected:** nobody can delete it or rewrite its history.
 
 ## The data
 
