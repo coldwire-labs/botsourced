@@ -2,6 +2,7 @@
 
 import json
 import re
+import struct
 import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
@@ -11,9 +12,11 @@ import pytest
 from src import config, export
 
 SITE = Path(__file__).resolve().parent.parent / "site"
-FILES = {path.name: path.read_text() for path in SITE.iterdir()}
+LOGO = "coldwire-logo.png"
+FILES = {path.name: path.read_text() for path in SITE.iterdir() if path.name != LOGO}
 SCRIPTS = ("app.js", "data.mjs")
 LINKS = {
+    "https://coldwirelabs.com",
     "https://github.com/coldwire-labs/botsourced/blob/main/docs/METHOD.md",
     "mailto:corrections@coldwirelabs.com",
     "entries.csv",
@@ -57,7 +60,29 @@ def page() -> Page:
 
 
 def test_only_the_expected_files_are_published() -> None:
-    assert set(FILES) == {"index.html", "style.css", "favicon.svg", *SCRIPTS}
+    expected = {"index.html", "style.css", "favicon.svg", LOGO, *SCRIPTS}
+    assert {path.name for path in SITE.iterdir()} == expected
+
+
+def test_the_logo_is_small_and_has_no_metadata() -> None:
+    data = (SITE / LOGO).read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) < 20_000
+    assert struct.unpack(">II", data[16:24]) == (96, 96)
+    kinds, position = [], 8
+    while position < len(data):
+        length, kind = struct.unpack(">I4s", data[position : position + 8])
+        kinds.append(kind)
+        position += 12 + length
+    assert set(kinds) == {b"IHDR", b"IDAT", b"IEND"} and position == len(data)
+
+
+def test_the_only_picture_is_the_logo_in_its_link(page: Page) -> None:
+    images = [number for number, (tag, _) in enumerate(page.tags) if tag == "img"]
+    assert len(images) == 1
+    size = {"width": "32", "height": "32"}
+    assert page.tags[images[0]][1] == {"src": LOGO, "alt": "Coldwire Labs"} | size
+    link = {"class": "brand", "href": "https://coldwirelabs.com", "rel": "noopener noreferrer"}
+    assert page.tags[images[0] - 1] == ("a", link)
 
 
 def test_the_content_policy_comes_first_and_is_strict(page: Page) -> None:
@@ -71,7 +96,7 @@ def test_nothing_is_inline_or_from_another_site(page: Page) -> None:
     assert page.inline == ""
     for tag, attributes in page.tags:
         assert not [name for name in attributes if name.startswith("on") or name == "style"], tag
-        assert tag not in ("iframe", "object", "embed", "base", "form", "img"), tag
+        assert tag not in ("iframe", "object", "embed", "base", "form"), tag
         if tag in ("script", "link"):
             assert (attributes.get("src") or attributes.get("href")) in FILES
     assert {attributes["href"] for tag, attributes in page.tags if tag == "a"} == LINKS
@@ -94,7 +119,7 @@ def test_the_page_says_what_it_must(page: Page) -> None:
     text = " ".join(page.text.split())
     assert config.PROJECT_NAME in text
     assert "We show what each company said. We don’t claim AI caused any layoff." in text
-    assert "Checked twice a day." in text
+    assert "Checked twice a day." in text and "A Coldwire Labs project" in text
     assert "Candidate ID" not in FILES["app.js"] and "Reviewer Notes" not in FILES["app.js"]
 
 
@@ -119,7 +144,7 @@ def test_the_gathered_files_are_only_the_site_and_the_data(tmp_path: Path) -> No
         ["bash", "-e", "-c", script], cwd=SITE.parent, env={"RUNNER_TEMP": str(tmp_path), "PATH": "/usr/bin:/bin"},
         check=True,
     )  # fmt: skip
-    assert {path.name for path in (tmp_path / "site").iterdir()} == {*FILES, "entries.csv", "updated.txt"}
+    assert {path.name for path in (tmp_path / "site").iterdir()} == {*FILES, LOGO, "entries.csv", "updated.txt"}
     assert re.fullmatch(r"\d{4}-\d\d-\d\d\n", (tmp_path / "site/updated.txt").read_text())
 
 

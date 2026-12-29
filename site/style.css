@@ -39,6 +39,8 @@ body {
 }
 
 h1 { margin: 0; font-size: 1.75rem; line-height: 1.2; }
+.brand { display: inline-flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem; font-size: 0.875rem; }
+.brand img { display: block; }
 header p { max-width: 46rem; margin: 0.5rem 0 0; color: var(--muted); }
 header .tagline { color: var(--text); font-size: 1.125rem; }
 a { color: var(--link); text-underline-offset: 0.15em; }
